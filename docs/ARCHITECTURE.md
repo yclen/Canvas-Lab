@@ -109,7 +109,10 @@
   Ctrl+Backspace (word); long text scrolls sideways. Key-repeat (`TEXT_KEY_REPEAT`) is
   switched on only while a text box is open, so held keys don't repeat on the canvas
 - **Copy** (Edit menu) for buttons/name tags/walls; **C** key drops a copy of the selection
-  centered at the mouse cursor (works for any node type + walls); clipboard paste (**q** or Ctrl+V) in text fields
+  centered at the mouse cursor (works for any node type + walls). With several selected, they're
+  copied as a group (`copy_objects`, then `App.place_many`): same layout, every copy a new id,
+  wires between them rewired to the copies (`_remap_ids`, as for machines), wires from outside
+  kept; the copies end up selected. Each type's `COPY_SKIP` still applies (a neuron's W's); clipboard paste (Ctrl+V) in text fields
 
 ---
 
@@ -263,7 +266,8 @@ screens, but keep inputs left and the output right.
 | PM100D | `wavelength`, at its center | one dot (`power`), right, level with the LCD | its own look, on purpose |
 | Flip mirror, Filter wheel, Zaber | one dot (`up` / `position` / `target`), left — a ring until linked | each reading + setting, center | its own look, on purpose |
 | Excitation filters | `center` / `width`, at its center | one dot (`actual_center`), right, level with the strip | its own look, on purpose |
-| Every other device (servo, SuperK, spectrometer) | each setting, at its center | each reading + setting, center | its own look, on purpose |
+| Spectrometer | `integration_ms`: one dot, left, level with the footer — a ring until linked | each reading + setting, center | its own look, on purpose |
+| Every other device (servo, SuperK) | each setting, at its center | each reading + setting, center | its own look, on purpose |
 
 - **Outputs:** `outputs()` → `{name: number or None}` is how values are read; `gives()`
   declares them (name, unit), so the panel and the pickers can list them even while a value is
@@ -593,8 +597,8 @@ is visible testing: it sets a control to each value in turn and reads the output
 
 **Building** (`agent_api.change`; positions with `--zone` are from the zone's top-left, a negative
 one as `--at=-200,100`):
-- `create TYPE --at X,Y [--zone Z] [--name N] [--set key=value ...]` — any buildable type (not
-  hardware, not zones / walls / trains / launchers), wholly inside a Claude zone; its id goes on that
+- `create TYPE --at X,Y [--zone Z] [--name N] [--set key=value ...]` — any buildable type (devices
+  too, placed disconnected; not the instrument server, zones / walls / trains / launchers), wholly inside a Claude zone; its id goes on that
   zone's `made` list (saved with the zone). A Label's words are its name.
 - `set ID key=value ...` — any setting or hidden state (an expression, a range; not links, not
   `made`), typed values parsed the panel's way, numbers clamped, choices checked;
@@ -625,8 +629,12 @@ one as `--at=-200,100`):
 (the zone's `made`) and its center is still inside that zone — drag one out and it's yours; one that
 only pokes out (a zone made smaller) stays Claude's to repair. New places must be wholly inside: a
 create or move that wouldn't be is refused, and a `set` that would grow an object past the edge is
-taken back whole and refused. Never a
-`Device` (or the instrument server): those are yours to place and connect. A refused change answers
+taken back whole and refused. **Devices:** Claude may place a `Device` (a view of the device,
+always disconnected) and wire its inputs, but never connects one: `connect` / `device` / `catalog`
+can't be set, and Connect and device actions are panel clicks, which an agent can't make. While
+*you* have one of Claude's devices connected, nothing that is it or feeds it through any chain of
+wires may be changed — `set`, `link`, `unlink`, `delete`, `weight` are refused (`_drives_live_device`),
+since that would move real hardware; `move` still works. Never the instrument server. A refused change answers
 `{"ok": false, "refused": true, "error": why}`; everything else an agent sends (clicks, menus,
 commands, add) is refused. `agent_api.py` is in `world_link.CODE_FILES`, so a client and a world with
 different copies are turned away.

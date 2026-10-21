@@ -4,7 +4,8 @@ It joins the world as "Claude" with the agent role (see agent_api.py: the
 world checks everything an agent asks), does one thing, prints the answer as
 JSON, and leaves. The world must be running (Launch world on the home screen);
 it never touches the save file. Claude builds only inside a Claude zone, only
-on what it made there, never lab hardware — the world refuses anything else
+on what it made there; devices it places stay disconnected (Connect is
+yours) — the world refuses anything else
 and says why.
 
 Working where you can see it: start `attach` (in the background) first — Claude joins once and

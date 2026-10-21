@@ -141,9 +141,8 @@ class WorldApp(canvas.App):
             self.run(lambda: on_answer(msg), msg.get("view"))
 
     # --- What object code shows: sent to the window -------------------------------------
-    def ask(self, prompt, on_submit, *, value="", q_pastes=True):
-        self.ui("ask", lambda m: on_submit(str(m.get("value", ""))), prompt=prompt, value=value,
-                q_pastes=q_pastes)
+    def ask(self, prompt, on_submit, *, value=""):
+        self.ui("ask", lambda m: on_submit(str(m.get("value", ""))), prompt=prompt, value=value)
 
     def confirm(self, message, sub, on_confirm, ok_label="Delete"):
         self.ui("confirm", lambda m: on_confirm(), message=message, sub=sub, ok_label=ok_label)
@@ -572,6 +571,7 @@ def main():
         sys.__excepthook__(exc_type, exc, tb)
     sys.excepthook = on_crash
     threading.excepthook = lambda args: on_crash(args.exc_type, args.exc_value, args.exc_traceback)
+    canvas.catch_native_crashes("world")
 
     instruments.client.start()          # devices: only the world talks to the instrument server
     world_thread = threading.Thread(target=world.run, name="world", daemon=True)

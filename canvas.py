@@ -124,6 +124,53 @@ def report_error(where, exc=None):
         pass
 
 
+_native_crash_file = None   # kept open for the process's life: faulthandler writes to it as it dies
+
+
+def catch_native_crashes(where):
+    """Make a crash below Python (pygame/SDL, numpy, a driver …) leave its
+    traceback too. faulthandler can only write raw text as the process dies,
+    so each process gets its own saves/crash-<pid>.txt; on a later start any
+    such file with something in it is moved into errors.log (stamped with when
+    it happened), and empty ones — clean exits — are just removed."""
+    global _native_crash_file
+    import faulthandler
+    import glob
+    for path in glob.glob(os.path.join(SAVES_DIR, "crash-*.txt")):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read().strip()
+            if text:
+                label = os.path.basename(path)[len("crash-"):-len(".txt")]   # "<where>-<pid>"
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
+                with open(ERRORS_FILE, "a", encoding="utf-8") as f:
+                    f.write(f"--- {stamp}  native crash ({label})\n{text}\n\n")
+            os.remove(path)
+        except OSError:
+            pass                                # still open: that process is running
+    try:
+        os.makedirs(SAVES_DIR, exist_ok=True)
+        _native_crash_file = open(os.path.join(SAVES_DIR, f"crash-{where}-{os.getpid()}.txt"), "w",
+                                  encoding="utf-8")
+        faulthandler.enable(file=_native_crash_file, all_threads=True)
+    except OSError:
+        return
+    import atexit
+    atexit.register(_forget_native_crash_file)
+
+
+def _forget_native_crash_file():
+    """A clean exit: nothing died. (On Windows faulthandler also writes access
+    violations something caught and survived, e.g. inside ctypes — not crashes.)"""
+    import faulthandler
+    try:
+        faulthandler.disable()
+        _native_crash_file.close()
+        os.remove(_native_crash_file.name)
+    except OSError:
+        pass
+
+
 # ============================================================================
 # FONTS — cached pygame fonts so per-frame re-rendering doesn't rebuild them
 # ============================================================================
@@ -2353,14 +2400,14 @@ class Neuron(Agent):
             self.set_equation(text)              # restarts the clock at t = 0
             app.save()
         app.ask("Firing equation (e.g. every(1), poisson(0.5)):", submit,
-                value=self.equation, q_pastes=False)   # so 'sqrt' can be typed
+                value=self.equation)
 
     def edit_trigger(self, app):
         def submit(text):
             self.set_trigger(text)               # resets the clock; waits for the trigger
             app.save()
         app.ask("Clock trigger, e.g. W > 3 (empty = none):", submit,
-                value=self.trigger, q_pastes=False)
+                value=self.trigger)
 
     def edit_t_end(self, app):
         def submit(text):
@@ -3089,31 +3136,83 @@ def copy_object(obj, at=None):
     return new
 
 
+def copy_objects(objs, at):
+    """Duplicate the copyable objects among objs as a group centered on world
+    point `at`, keeping their layout: each copy gets a new id, links between
+    them are rewired to the copies, and links from outside are kept (as a
+    single copy keeps them). Returns the new objects ([] if none can be copied)."""
+    kept = [o for o in objs if o.copyable]
+    mapping = {o.id: new_id() for o in kept}
+    copies = []
+    for o in kept:
+        data = o.to_dict()
+        for key in o.COPY_SKIP:
+            data.pop(key, None)
+        copies.append(object_from_dict(_remap_ids(data, mapping)))
+    left, top, right, bottom = group_bounds(copies)
+    dx, dy = at[0] - (left + right) / 2, at[1] - (top + bottom) / 2
+    for new in copies:
+        new.move(dx, dy)
+    return copies
+
+
 # ---- Machines: a saved group of objects, placed again as a whole ------------
 # Select objects, right-click ▸ Create machine…: they're packaged as one Machine
 # object (things.py), and saved to saves/machines.json (next to Nodes.json) with
 # its ports. The E menu's Machines tab lists them; placing one builds a fresh
 # Machine — new ids, with links between its own objects rewired to the new
 # copies. Older machines (no ports) place as their loose objects, the old way.
+# The file is shared: the world saves the machines its players make, while each
+# window lists them (E menu) and renames/deletes them — other PCs too. So it's
+# read again whenever it has changed, and every change is made to what's in the
+# file right then, never to an old copy (that would wipe out machines saved elsewhere).
 MACHINES_FILE = os.path.join(SAVES_DIR, "machines.json")
-_machines = None        # loaded on first use, then kept in step with the file
+_machines = None        # the file's machines as last read ...
+_machines_stamp = None  # ... and its (mtime, size) then
+
+
+def _file_stamp(path):
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
 
 
 def machines():
     """The saved machines: [{"name", "created", "center": [x, y], "objects": [saved dicts]}]."""
-    global _machines
-    if _machines is None:
+    global _machines, _machines_stamp
+    stamp = _file_stamp(MACHINES_FILE)
+    if _machines is None or stamp != _machines_stamp:
         try:
             with open(MACHINES_FILE, "r", encoding="utf-8") as f:
                 _machines = list(json.load(f).get("machines", []))
+            _machines_stamp = stamp
         except (OSError, ValueError, AttributeError):
-            _machines = []
+            if _machines is None or stamp is None:      # missing: none. (Half-written: keep the last read.)
+                _machines, _machines_stamp = [], stamp
     return _machines
 
 
-def _save_machines():
-    with open(MACHINES_FILE, "w", encoding="utf-8") as f:
-        json.dump({"machines": machines()}, f, indent=2)
+def change_machines(change):
+    """Run change(list) on the machines as the file has them now, then write them
+    back (whole, so a reader never sees half a file). Returns what change returned."""
+    global _machines_stamp
+    result = change(machines())
+    tmp = f"{MACHINES_FILE}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"machines": _machines}, f, indent=2)
+    os.replace(tmp, MACHINES_FILE)
+    _machines_stamp = _file_stamp(MACHINES_FILE)
+    return result
+
+
+def same_machine(a, b):
+    """Is a the saved machine b, read again? (Lists are re-read from the file, so
+    they're new dicts: match a packaged one by uid, an older one by name and when made.)"""
+    if a.get("uid") or b.get("uid"):
+        return a.get("uid") == b.get("uid")
+    return (a.get("name"), a.get("created")) == (b.get("name"), b.get("created"))
 
 
 def group_bounds(objs):
@@ -3148,11 +3247,6 @@ def save_machine(name, objs, **extra):
     kept, _skipped = machine_parts(objs)
     if not kept:
         return None
-    taken = {m["name"] for m in machines()}
-    base, n = name.strip() or "Machine", 2
-    name = base
-    while name in taken:
-        name, n = f"{base} ({n})", n + 1
     left, top, right, bottom = group_bounds(kept)
     saved = []
     for o in kept:
@@ -3160,25 +3254,36 @@ def save_machine(name, objs, **extra):
         for key in o.COPY_SKIP:
             d.pop(key, None)
         saved.append(d)
-    machine = {"name": name, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-               "center": [(left + right) / 2, (top + bottom) / 2], "objects": saved, **extra}
-    machines().append(machine)
-    _save_machines()
-    return machine
+
+    def add(listed):
+        taken = {m["name"] for m in listed}
+        base, n = name.strip() or "Machine", 2
+        unique = base
+        while unique in taken:
+            unique, n = f"{base} ({n})", n + 1
+        machine = {"name": unique, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                   "center": [(left + right) / 2, (top + bottom) / 2], "objects": saved, **extra}
+        listed.append(machine)
+        return machine
+    return change_machines(add)
 
 
 def rename_machine(machine, name):
-    if name.strip() and name.strip() not in {m["name"] for m in machines() if m is not machine}:
-        machine["name"] = name.strip()
-        _save_machines()
+    name = name.strip()
+
+    def rename(listed):
+        here = next((m for m in listed if same_machine(m, machine)), None)
+        if here is None or not name or name in {m["name"] for m in listed if m is not here}:
+            return False
+        here["name"] = machine["name"] = name
         return True
-    return False
+    return change_machines(rename)
 
 
 def delete_machine(machine):
-    if machine in machines():
-        machines().remove(machine)
-        _save_machines()
+    def delete(listed):
+        listed[:] = [m for m in listed if not same_machine(m, machine)]
+    change_machines(delete)
 
 
 def _remap_ids(value, mapping):
@@ -3384,15 +3489,15 @@ class TextInputModal:
     hands the text to `on_submit`.
 
     Editing keys: Left/Right move the cursor, Home/End jump to the ends,
-    Backspace/Delete remove around it (Ctrl+Backspace removes a word). Holding a
-    key repeats it — the loop turns on key-repeat while one of these is open."""
+    Backspace/Delete remove around it (Ctrl+Backspace removes a word), Ctrl+V
+    pastes. Holding a key repeats it — the loop turns on key-repeat while one of
+    these is open."""
 
-    def __init__(self, prompt, on_submit, *, value="", q_pastes=True):
+    def __init__(self, prompt, on_submit, *, value=""):
         self.prompt = prompt
         self.on_submit = on_submit
         self.value = value
         self.cursor = len(value)   # insertion point: index into value
-        self.q_pastes = q_pastes   # False where 'q' must be typable (e.g. sqrt)
         self._last_key = 0         # ticks of the last edit, so the caret shows while typing
 
     def commit(self):
@@ -3406,12 +3511,11 @@ class TextInputModal:
         if event.type in (pygame.TEXTINPUT, pygame.KEYDOWN):
             self._last_key = pygame.time.get_ticks()
         if event.type == pygame.TEXTINPUT:
-            if not (self.q_pastes and event.text in ("q", "Q")):   # 'q' pastes, so isn't typed
-                self._insert(event.text)
+            self._insert(event.text)
         elif event.type == pygame.KEYDOWN:
             ctrl = event.mod & pygame.KMOD_CTRL
-            if (self.q_pastes and event.key == pygame.K_q) or (event.key == pygame.K_v and ctrl):
-                # Paste the clipboard (q, or Ctrl+V); collapsed to one line.
+            if event.key == pygame.K_v and ctrl:
+                # Paste the clipboard, collapsed to one line.
                 self._insert(read_clipboard().replace("\r", " ").replace("\n", " "))
             elif event.key == pygame.K_BACKSPACE:
                 if ctrl:                                   # delete the word before the cursor
@@ -3464,8 +3568,7 @@ class TextInputModal:
             pygame.draw.line(surface, (255, 255, 255), (cx, field.y + 6), (cx, field.bottom - 6), 2)
         surface.set_clip(prev_clip)
 
-        paste = "Q: paste" if self.q_pastes else "Ctrl+V: paste"
-        hint = get_font(18).render(f"Enter: confirm     Esc: cancel     {paste}",
+        hint = get_font(18).render("Enter: confirm     Esc: cancel     Ctrl+V: paste",
                                    True, (150, 150, 160))
         surface.blit(hint, (box.x + 16, box.bottom - 24))
 
@@ -4755,15 +4858,17 @@ class InventoryPanel:
     name. Wheel scrolls; clicking a tile picks that type (the loop then calls
     commit() -> on_pick(cls), which runs cls.create). E / Esc / a click outside
     closes it. Tabs: "All", plus one per CATEGORY that any type sets, plus
-    "Machines" (saved groups of objects; right-click one to rename / delete it).
+    "Machines" (saved groups of objects; right-click one to rename / delete it —
+    that menu opens over this one, which stays open behind it).
 
     It's a modal (same handle_event/commit/draw interface as the dialogs), and
     the App keeps one instance, so the tab and scroll position stick around."""
 
     def __init__(self, on_pick, on_context=None):
         self.on_pick = on_pick
-        self.on_context = on_context   # on_context(machine, pos): a right-click on a machine
-        self.context = None
+        self.on_context = on_context   # on_context(machine) -> its right-click menu's items
+        self.menu = None               # that menu, while open (a ContextMenu drawn over this)
+        self.chosen = None             # the menu item picked: run on commit
         self.tab = "All"
         self.scroll = 0          # px scrolled down in the grid
         self.picked = None
@@ -4835,6 +4940,18 @@ class InventoryPanel:
 
     # --- Modal interface --------------------------------------------------------
     def handle_event(self, event, screen_size):
+        if self.menu is not None:
+            result = self.menu.handle_event(event, screen_size)
+            if result == "submit":
+                self.chosen, self.menu = self.menu, None
+                return "submit"
+            if result == "cancel":
+                self.menu = None            # just the menu: this stays open
+                if not (event.type == pygame.MOUSEBUTTONDOWN and event.button == 3):
+                    return None
+                # (a right-click elsewhere: carry on below — another machine's menu)
+            else:
+                return None
         if event.type == pygame.KEYDOWN and event.key in (pygame.K_e, pygame.K_ESCAPE):
             return "cancel"
         if event.type == pygame.MOUSEWHEEL:
@@ -4858,14 +4975,14 @@ class InventoryPanel:
             if area.collidepoint(event.pos):
                 for rect, tile in tiles:
                     if isinstance(tile, MachineTile) and rect.collidepoint(event.pos):
-                        self.context = (tile.machine, event.pos)
-                        return "submit"
+                        self.menu = ContextMenu(event.pos, self.on_context(tile.machine))
+                        return None
         return None
 
     def commit(self):
-        if self.context is not None:
-            (machine, pos), self.context = self.context, None
-            self.on_context(machine, pos)
+        if self.chosen is not None:
+            menu, self.chosen = self.chosen, None
+            menu.commit()                   # (rename / delete: opens its own dialog)
             return
         cls, self.picked = self.picked, None
         if cls is not None:
@@ -4916,6 +5033,8 @@ class InventoryPanel:
             thumb_y = track.y + (area.height - thumb_h) * self.scroll // (content_h - area.height)
             pygame.draw.rect(surface, (55, 55, 64), track, border_radius=2)
             pygame.draw.rect(surface, (130, 130, 145), (track.x, thumb_y, 4, thumb_h), border_radius=2)
+        if self.menu is not None:
+            self.menu.draw(surface)
 
 
 # ============================================================================
@@ -4940,7 +5059,7 @@ class App:
         self.picker = PickMode()
         self.wire = WireMode()
         self.inventory = InventoryPanel(on_pick=lambda cls: cls.create(self),
-                                        on_context=lambda machine, pos: self.machine_menu(machine, pos))
+                                        on_context=self.machine_menu)
 
     @property
     def building(self):
@@ -4987,13 +5106,17 @@ class App:
         self.scene.add(obj)
         self.player.select_only(obj)
 
+    def place_many(self, objs):
+        """Add several new objects (a copied selection) with one save, and select them."""
+        self.scene.add_many(objs)
+        self.player.select_many(objs)
+
     def save(self):
         self.scene.save()
 
-    def ask(self, prompt, on_submit, *, value="", q_pastes=True):
-        """Open a text box; on Enter, on_submit(text) is called. Esc cancels.
-        q_pastes=False when the user needs to type a 'q' (e.g. 'sqrt')."""
-        self.modal = TextInputModal(prompt, on_submit, value=value, q_pastes=q_pastes)
+    def ask(self, prompt, on_submit, *, value=""):
+        """Open a text box; on Enter, on_submit(text) is called. Esc cancels."""
+        self.modal = TextInputModal(prompt, on_submit, value=value)
 
     def confirm(self, message, sub, on_confirm, ok_label="Delete"):
         """Open a Cancel / <ok_label> dialog; on_confirm() runs if they confirm."""
@@ -5210,8 +5333,9 @@ class App:
                              lambda: None, ok_label="OK")
         self.ask(f"Name for this machine ({len(kept)} object{'' if len(kept) == 1 else 's'}):", named)
 
-    def machine_menu(self, machine, pos):
-        """Right-click on a machine in the E menu: rename or delete it (then back to the menu)."""
+    def machine_menu(self, machine):
+        """The items of a machine's right-click menu in the E menu: rename or delete
+        it (then back to the E menu)."""
         def rename():
             def submit(text):
                 rename_machine(machine, text)
@@ -5224,7 +5348,7 @@ class App:
                 self.open_inventory()
             self.confirm(f"Delete machine '{machine['name']}'?",
                          "The saved machine only — objects already placed stay.", gone)
-        self.context_menu(pos, [("Rename…", rename, None), (f"Delete '{machine['name']}'", delete, "danger")])
+        return [("Rename…", rename, None), (f"Delete '{machine['name']}'", delete, "danger")]
 
 
 # ============================================================================
@@ -5602,8 +5726,12 @@ class JoinedApp(App):
 
     def place(self, obj):
         """A copy dropped with C: made here, added (and selected) in the world."""
-        self.send({"op": "add", "objects": [obj.to_dict()], "select": True})
-        self.player.select_ids([obj.id])
+        self.place_many([obj])
+
+    def place_many(self, objs):
+        """A copied selection: made here, added (and selected) in the world."""
+        self.send({"op": "add", "objects": [o.to_dict() for o in objs], "select": True})
+        self.player.select_ids([o.id for o in objs])
 
     def choose_take(self, target, src, key, port=None):
         self.send({"op": "choose_take", "target": target.id, "src": src.id, "key": key, "port": port})
@@ -5635,8 +5763,7 @@ class JoinedApp(App):
             self.send(dict({"op": "answer", "token": token}, **fields))
 
         if kind == "ask":
-            self.ask(msg["prompt"], lambda text: answer(value=text), value=msg.get("value", ""),
-                     q_pastes=msg.get("q_pastes", True))
+            self.ask(msg["prompt"], lambda text: answer(value=text), value=msg.get("value", ""))
         elif kind == "confirm":
             self.confirm(msg["message"], msg.get("sub", ""), lambda: answer(), ok_label=msg.get("ok_label", "Delete"))
         elif kind == "menu":

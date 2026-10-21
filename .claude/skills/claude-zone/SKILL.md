@@ -120,9 +120,12 @@ nothing changed, nothing to watch.
 
 - Only inside a Claude zone; only Claude's own objects (the zone's `made` list, center still in
   the zone). A refused change answers `"refused": true` with why — read it, don't retry blindly.
-- **Never hardware** (`hardware: true` in `catalog`: Devices, the instrument server). Where a
-  device is needed, put a Label placeholder (e.g. "Servo goes here → link its angle to Out")
-  and tell the user what to place and connect.
+- **Devices: place and wire, never connect.** Device types (`hardware: true` in `catalog`) can be
+  created — always disconnected — and their inputs linked. Claude can't connect them (the user
+  presses Connect), can't place the instrument server, and once the user has connected one, nothing
+  that is it or feeds it can be changed (refused: "… is connected"). So test logic *before* the
+  user connects, and tell them which devices to Connect when you're done. A device's inputs come
+  from the server's catalog: `query --id` it after creating to see them.
 - A `set` that would grow an object past the zone edge is refused whole: **move it first, then
   scale it**.
 - Don't resize the zone the user is working with unless asked (`resize-zone --zone Z --size W,H

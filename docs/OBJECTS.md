@@ -663,10 +663,12 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   `sim://` (a lamp, a 532 nm line and a breathing fluorescence band). Nothing is scanned until
   **GO LIVE** (the button drawn on the object — click it on the canvas — or the panel's Go live /
   Stop); Single scan takes one. While live, each poll (≤ 5 a second) takes one scan, so Stop
-  lands within one integration time; the last scan stays on screen. Params `integration_ms`,
-  `min_nm` / `max_nm`, `correction` (1/0) are the object's **Settings** (integration time shown
-  on the object), sent by the object and re-sent after a server restart; changing integration or
-  correction clears the background (a dark under other settings doesn't fit). Take background…
+  lands within one integration time; the last scan stays on screen. The **integration time** is
+  an input (`integration_ms`, ms): a dot on the body's left edge, level with the footer — a ring
+  until linked — so a slider or function can drive it; unlinked, it's set by hand on its input row.
+  It's shown on the object and clamped to 0.01 – 60000 ms. `min_nm` / `max_nm`, `correction` (1/0)
+  are **Settings**. All are sent by the object and re-sent after a server restart; changing
+  integration or correction clears the background (so a slider dragged across it clears it too) (a dark under other settings doesn't fit). Take background…
   (block the light: 10 scans averaged) / Clear background; **Save spectrum** writes the last scan
   at full precision to `saves/data/spectrum <time>.csv` (on the PC running the server). Outputs
   `peak_nm`, `peak`, `total`, `saturated` (raw, before correction, ≥ 0.98). ThorSpectra (or a

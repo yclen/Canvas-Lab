@@ -19,6 +19,7 @@ import ctypes
 import os
 import platform
 import sys
+import threading
 
 import pygame
 
@@ -51,6 +52,8 @@ def _on_crash(exc_type, exc, tb):
 
 
 sys.excepthook = _on_crash
+threading.excepthook = lambda args: _on_crash(args.exc_type, args.exc_value, args.exc_traceback)
+canvas.catch_native_crashes("window")
 pygame.init()
 
 icon = pygame.image.load(os.path.join(canvas.ASSETS_DIR, "icon.ico"))
@@ -310,10 +313,11 @@ def play(scene, player, link=None):
                     camera.zoom_at(getattr(event, "pos", mouse_pos), 1 + event.y * canvas.SCROLL_STEP)
 
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_c and not app.building:
-                # C: drop a copy of the selection at the mouse cursor.
-                new = canvas.copy_object(player.selected, at=camera.screen_to_world(mouse_pos))
-                if new is not None:
-                    app.place(new)
+                # C: drop a copy of the selection (one object or several, keeping
+                # their layout and the wires between them) at the mouse cursor.
+                new = canvas.copy_objects(player.selection, at=camera.screen_to_world(mouse_pos))
+                if new:
+                    app.place_many(new)
 
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_DELETE and not app.building:
                 app.menu_command("delete_node")   # deletes at once, like Edit ▸ Delete

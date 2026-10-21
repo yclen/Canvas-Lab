@@ -9,7 +9,10 @@ Looking:
     {"op": "query", "zone"? | "id"? | "near"?}  -> {"objects": [object, ...]}
     {"op": "check", "zone"}                -> {"problems": [...], "used"}   overlaps, crowding, poking out
 Building — only inside a Claude zone (canvas.ClaudeZone), only on what it made
-there (the zone's `made` list), never lab hardware (things.Device):
+there (the zone's `made` list). Device objects (things.Device) may be placed and
+wired, but are never connected (Connect, `connect` / `device` are the user's), and
+while the user has one connected, nothing that is it or feeds it may be changed
+(set, link, unlink, delete) — that would move real hardware. Never the instrument server:
     {"op": "create", "type", "at": [x, y], "name"?, "settings"?: {key: value}}  -> {"id", "object"}
     {"op": "set", "id", "settings": {key: value}}       any setting or state (a function's expression, …)
     {"op": "link", "target", "port", "src", "key"}      target's input follows src's output
@@ -48,8 +51,49 @@ def _doc(cls):
 
 
 def is_hardware(cls):
-    """Lab hardware (a Device, the instrument server): never an agent's to make or touch."""
+    """Lab hardware (a Device, the instrument server)."""
     return any(k.__name__ in ("Device", "InstrumentServer") for k in cls.__mro__)
+
+
+def is_device(cls):
+    """A device object (not the instrument server): an agent may place one and wire its
+    inputs, but it always stays disconnected — Connect is the user's to press."""
+    return any(k.__name__ == "Device" for k in cls.__mro__)
+
+
+DEVICE_KEYS = ("connect", "device", "catalog")     # which device it is, and whether it's connected: never an agent's
+
+
+def _live(obj):
+    """A device the user has connected (its wires now move real hardware)."""
+    return is_device(type(obj)) and bool(getattr(obj, "connect", False))
+
+
+def _drives_live_device(scene, obj):
+    """The connected device obj is, or feeds (through any chain of wires), or None — a change
+    there would move real hardware, so it's refused."""
+    readers = {}
+    for o in scene.objects:
+        for spec in (getattr(o, "links", None) or {}).values():
+            if isinstance(spec, dict) and spec.get("id"):
+                readers.setdefault(spec["id"], []).append(o)
+    seen, todo = set(), [obj]
+    while todo:
+        o = todo.pop()
+        if o.id in seen:
+            continue
+        seen.add(o.id)
+        if _live(o):
+            return o
+        todo.extend(readers.get(o.id, ()))
+    return None
+
+
+def _not_live(scene, obj):
+    live = _drives_live_device(scene, obj)
+    if live is not None:
+        what = "is" if live is obj else f"feeds {live.TYPE} {live.id}, which is"
+        raise Refused(f"{obj.TYPE} {obj.id} {what} connected — while it is, changes there are yours to make")
 
 
 # --- zones ---------------------------------------------------------------------------------
@@ -268,6 +312,8 @@ def _apply_settings(obj, settings, undo=None):
             continue
         if key in ("links", "made"):
             raise Refused(f"'{key}' isn't set this way (links: use link)")
+        if key in DEVICE_KEYS and is_hardware(type(obj)):
+            raise Refused(f"'{key}' is yours: Claude never connects a device or picks which one it is")
         try:
             prop = obj.prop(key)
         except StopIteration:
@@ -289,8 +335,8 @@ def create(scene, type_name, at, name=None, settings=None):
     cls = canvas.OBJECT_TYPES.get(type_name)
     if cls is None or not getattr(cls, "MENU_LABEL", None):
         raise Refused(f"no buildable type '{type_name}' — see catalog")
-    if is_hardware(cls):
-        raise Refused(f"{type_name} is lab hardware: devices are yours to place and connect")
+    if is_hardware(cls) and not is_device(cls):
+        raise Refused(f"{type_name} is the hardware's on/off switch: yours to place and connect")
     if type_name in NOT_BUILDABLE:
         raise Refused(f"{type_name} isn't something Claude builds")
     x, y = (float(v) for v in at)
@@ -301,6 +347,8 @@ def create(scene, type_name, at, name=None, settings=None):
     if name is not None and hasattr(obj, "text"):
         obj.text = str(name)
     _apply_settings(obj, settings)
+    if is_device(cls):
+        obj.connect = False                        # a view of the device, off until you press Connect
     problem = _setting_problem(obj)
     if problem:
         raise Refused(f"{problem} — not made")
@@ -335,6 +383,7 @@ def set_settings(scene, id, settings):
     """Change settings; one that would leave the object poking out of its zone (it grew past an
     edge) is taken back whole and refused — move it somewhere with room first."""
     obj, zone = _mine(scene, id)
+    _not_live(scene, obj)
     was_inside = zone_holding(scene, obj) is not None
     undo = {}
     try:
@@ -366,6 +415,7 @@ def link(scene, target_id, port, src_id, key):
     """target's input `port` follows src's output `key`. The target must be Claude's;
     the source may be anything inside a Claude zone (yours too, e.g. a slider you put there)."""
     target, _zone = _mine(scene, target_id)
+    _not_live(scene, target)
     src = scene.by_id.get(src_id)
     if src is None:
         raise Refused(f"no object with id {src_id}")
@@ -385,6 +435,7 @@ def link(scene, target_id, port, src_id, key):
 
 def unlink(scene, target_id, port):
     target, _zone = _mine(scene, target_id)
+    _not_live(scene, target)
     target.unlink(port)
     return target
 
@@ -412,6 +463,8 @@ def delete(scene, ids):
     """Delete Claude's own objects (they can be brought back like any delete: Claude's Ctrl+Z is the world's)."""
     objs = [_mine(scene, i)[0] for i in ids]
     for o in objs:
+        _not_live(scene, o)
+    for o in objs:
         _forget(scene, o.id)
     scene.delete_many(objs, by=AGENT_NAME)
     return [o.id for o in objs]
@@ -422,6 +475,7 @@ def set_weight(scene, from_id, to_id, value):
     Claude's neurons in a Claude zone — never a W onto, or out of, one of yours."""
     src, _zone = _mine(scene, from_id)
     dst, _zone = _mine(scene, to_id)
+    _not_live(scene, dst)
     if not (isinstance(src, canvas.Neuron) and isinstance(dst, canvas.Neuron)):
         raise Refused("a weight joins two neurons")
     if src is dst:

@@ -63,8 +63,8 @@ import instruments
 import plotting
 from canvas import (OBJECT_TYPES, PORT_REACH, SAVES_DIR, WARN_COLOR, Btn, CanvasObject, Field, Give, Prop, Row,
                     Scene, ScrollList, Section, Stepper, Take, Thing, _remap_ids, alpha_layer, clip_text, draw_arc,
-                    draw_rect, font_px, format_value, get_font, group_bounds, machines, new_id, object_from_dict,
-                    panel_button, run_action, save_machine, short_name, _save_machines)
+                    draw_rect, font_px, format_value, get_font, group_bounds, change_machines, new_id,
+                    object_from_dict, panel_button, run_action, save_machine, short_name)
 from plotting import nice_step
 from world_link import world_time
 
@@ -2275,7 +2275,7 @@ class Function(Thing):
         def submit(text):
             self.expression = text.strip()
             app.save()
-        app.ask("Equation  y =", submit, value=self.expression, q_pastes=False)
+        app.ask("Equation  y =", submit, value=self.expression)
 
     def on_click(self, pos, app):
         name = self.chip_at(pos, app.camera)
@@ -5545,7 +5545,7 @@ class Device(Thing):
                 pass
         lo, hi = spec.get("min"), spec.get("max")
         span = f" ({lo:g}–{hi:g} {spec.get('unit', '')})" if lo is not None and hi is not None else ""
-        app.ask(f"Set {param}{span}:", submit, value=f"{spec.get('value', 0):g}")
+        app.ask(f"Set {param}{span}:", submit, value=f"{spec.get('value') or 0:g}")   # (a device with no reading yet reports None)
 
     def change_port(self, app):
         """Type a new port (or "auto"); the server restarts the device on it.
@@ -6887,10 +6887,11 @@ class Spectrometer(YScale, Device):
     live spectrum over a wavelength axis with a rainbow strip.
 
     GO LIVE (the button on the object, or the panel) starts scanning; click it
-    again to stop — the last scan stays on screen. Integration time,
-    wavelength window and amplitude correction are Settings: this object sends
-    them to the device (and again after a server restart). The integration time
-    is shown on the object. Peak wavelength / height, total and saturated are
+    again to stop — the last scan stays on screen. The integration time is an
+    input (its dot on the body's left edge, level with the footer): link it to
+    a slider, a function, …, or set it by hand while unlinked; it's shown on the
+    object. The wavelength window and amplitude correction are Settings. This
+    object sends all of them to the device (and again after a server restart). Peak wavelength / height, total and saturated are
     outputs; the spectrum itself is drawn, not linked.
 
     Zoom: the whole spectrum comes over at full resolution; the screen draws
@@ -6906,7 +6907,7 @@ class Spectrometer(YScale, Device):
     SIZE = (380, 240)
     DOT_COLOR = SPEC_CURVE
     PROPS = [Prop("integration_ms", "Integration time", "float", 100.0, min=0.01, max=60000, unit="ms",
-                  prompt="Integration time in ms (0.01 – 60000):"),
+                  hidden=True),                # set on its input row (by hand, or linked) — see takes()
              Prop("min_nm", "Window from", "float", 360.0, min=190, max=1020, unit="nm",
                   prompt="Start of the wavelength window (nm):"),
              Prop("max_nm", "Window to", "float", 1000.0, min=190, max=1020, unit="nm",
@@ -6941,7 +6942,35 @@ class Spectrometer(YScale, Device):
                 setattr(self, key, value >= 0.5 if key == "correction" else float(value))
 
     def takes(self):
-        return []                    # its settings are Settings (kept, and re-sent), not inputs
+        """The integration time: follows its link, or what's set by hand. (The other
+        settings stay Settings; any other old link is listed so it can be unlinked.)"""
+        return ([Take("integration_ms", "integration time", unit="ms", current=lambda: self.integration_ms,
+                      set_by_hand=self.set_integration)] +
+                [Take(port) for port in self.links if port != "integration_ms"])
+
+    def set_integration(self, app):
+        def submit(text):
+            try:
+                ms = float(text.strip().lower().removesuffix("ms"))
+            except ValueError:
+                return
+            self.integration_ms = min(60000.0, max(0.01, ms))
+            app.save()
+        app.ask("Integration time in ms (0.01 – 60000):", submit, value=f"{self.integration_ms:g}")
+
+    def _in_dot_y(self, top, h):
+        """The input dot's height: level with the footer (the Live button and the time shown)."""
+        return top + h * 0.905
+
+    def input_point(self, port):
+        if port != "integration_ms":
+            return self.center
+        c, w, h = self.world_center, self.world_width, self.world_height
+        return (c.x - w / 2 + w * 0.07, self._in_dot_y(c.y - h / 2, h))   # on the body, past the fiber port
+
+    def take_at(self, pos, camera):
+        dot = pygame.Vector2(camera.world_to_screen(self.input_point("integration_ms")))
+        return "integration_ms" if dot.distance_to(pos) <= max(PORT_REACH, 8 * self.scale * camera.zoom) else None
 
     def on_prop_changed(self, key):
         super().on_prop_changed(key)
@@ -6970,6 +6999,10 @@ class Spectrometer(YScale, Device):
         return bool(self.readings_now().get("live"))
 
     def tick(self, dt):
+        if "integration_ms" in self.links:                   # linked: the setting follows its source
+            value = self.take("integration_ms")
+            if value is not None and math.isfinite(value):
+                self.integration_ms = min(60000.0, max(0.01, float(value)))
         super().tick(dt)
         if self.running():
             for key, value in self.settings().items():      # the client skips repeats
@@ -7011,7 +7044,10 @@ class Spectrometer(YScale, Device):
                               self._layout(self.screen_rect(camera))["button"].collidepoint(mouse_pos))
 
     def on_click(self, pos, app):
-        """A click on the Live button toggles scanning (and doesn't select)."""
+        """A click on the input dot links it; on the Live button toggles scanning (and doesn't select)."""
+        if self.take_at(pos, app.camera):
+            self.pick(app, "integration_ms")
+            return True
         if self.running() and self._layout(self.screen_rect(app.camera))["button"].inflate(6, 6).collidepoint(pos):
             self.toggle_live(app)
             return True
@@ -7088,6 +7124,8 @@ class Spectrometer(YScale, Device):
         draw_rect(surface, (12, 12, 16), body.move(0, max(1, s // 40)), border_radius=radius)
         draw_rect(surface, SPEC_BODY, body, border_radius=radius)
         draw_rect(surface, shade(SPEC_BODY, 1.6), body, width=max(1, s // 90), border_radius=radius)
+        draw_input_dot(surface, (body.x, round(self._in_dot_y(rect.y, rect.height))),
+                       self.take_source("integration_ms") is not None, s)
         led_r = max(2, s // 36)
         led = (body.right - pad - led_r, body.y + pad + lay["header_h"] // 2)
         if status in ("ok", "starting", "error", "missing", "connecting"):
@@ -8364,12 +8402,13 @@ class Machine(Thing):
         """The ports were edited: save, and keep the saved machine (E menu) in step, so
         the next one placed has them too. Its parts are in the same order as this
         machine's, so ids are matched by position."""
-        defn = next((m for m in machines() if m.get("uid") == self.definition and self.definition), None)
-        if defn is not None and len(defn.get("objects", [])) == len(self.parts):
-            to_defn = {o.id: d.get("id") for o, d in zip(self.parts, defn["objects"])}
-            defn["ports_in"] = _remap_ids(copy.deepcopy(self.ports_in), to_defn)
-            defn["ports_out"] = _remap_ids(copy.deepcopy(self.ports_out), to_defn)
-            _save_machines()
+        def update(listed):
+            defn = next((m for m in listed if m.get("uid") == self.definition and self.definition), None)
+            if defn is not None and len(defn.get("objects", [])) == len(self.parts):
+                to_defn = {o.id: d.get("id") for o, d in zip(self.parts, defn["objects"])}
+                defn["ports_in"] = _remap_ids(copy.deepcopy(self.ports_in), to_defn)
+                defn["ports_out"] = _remap_ids(copy.deepcopy(self.ports_out), to_defn)
+        change_machines(update)
         app.save()
 
     def outputs(self):
