@@ -13,3 +13,6 @@ experiments/
 
 # Obsidian vault settings (the docs are opened in Obsidian) — never committed
 .obsidian/
+
+# emission quantum yield work (its own app, results, spectra, state) — kept out of the repo
+emission_qy/
