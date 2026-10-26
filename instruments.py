@@ -113,6 +113,13 @@ class InstrumentClient:
             if self._sent.get(key) != value:
                 self._pending[key] = value
 
+    def forget(self, device, param):
+        """Let the next set() of this param through even if it repeats the last
+        value sent — for a param the device can change by itself (a galvo
+        position a scan moved: setting it back to where it was must still go)."""
+        with self._lock:
+            self._sent.pop((device, param), None)
+
     def send(self, message):
         """Queue any other request for the server, e.g. {"op": "add_device", ...}."""
         with self._lock:

@@ -7850,6 +7850,648 @@ class FilterWheel(Device):
             y += ts.get_height() * 1.05
 
 
+# ---- Galvo: the scan mirrors on the Pulse Streamer ------------------------------
+GALVO_AMBER = (250, 199, 117)        # the spot, the held position, the active unit
+GALVO_PATH = (93, 202, 165)          # the running scan's shape
+GALVO_BTN = (8, 80, 65)
+GALVO_STOP = (121, 31, 31)
+GALVO_PENDING_SECONDS = 3.0          # longest a Start waits for the device to take the scan's settings
+GALVO_SHOWN_SECONDS = 1.0            # longest a dragged position shows before the device reports it
+GALVO_BUTTONS = ("line", "square", "raster")    # the scans with a button on the object
+
+# Every scan the driver has, as the panel shows it: (scan, title, fields). Field kinds:
+# "v" a position / size (stored in V, shown in V or µm), "speed" (V/ms or µm/ms), "us" µs,
+# "hz", "deg", "n" a count, "axis" X / Y, "rows" plain / serpentine, "s" a duration
+# (0 = until stopped). Stored values are the driver's (drivers/galvo_scanner.py SCANS).
+GALVO_SCANS = [
+    ("line", "Line scan", [("axis", "Axis", "axis", 0), ("amp_v", "Amplitude (±)", "v", 0.25),
+                           ("freq_hz", "Frequency", "hz", 100.0), ("s", "Duration", "s", 10.0)]),
+    ("square", "Square scan", [("size_v", "Size", "v", 0.5), ("speed", "Speed", "speed", 0.1),
+                               ("s", "Duration", "s", 10.0)]),
+    ("raster", "Raster scan", [("width_v", "Width", "v", 0.5), ("height_v", "Height", "v", 0.5),
+                               ("pixel_v", "Pixel", "v", 0.01), ("dwell_us", "Dwell", "us", 100.0),
+                               ("serpentine", "Rows", "rows", 1), ("s", "Duration", "s", 0.0)]),
+    ("polygon", "Polygon scan", [("sides", "Sides", "n", 6), ("radius_v", "Radius", "v", 0.5),
+                                 ("speed", "Speed", "speed", 0.1), ("s", "Duration", "s", 10.0)]),
+    ("rotating_square", "Rotating square", [("size_v", "Size", "v", 0.5), ("speed", "Speed", "speed", 0.1),
+                                            ("deg_per_lap", "Turn per lap", "deg", 5.0),
+                                            ("s", "Duration", "s", 10.0)]),
+    ("spiral", "Spiral scan", [("radius_v", "Radius", "v", 0.5), ("turns", "Turns", "n", 5),
+                               ("steps_per_turn", "Steps per turn", "n", 100), ("dwell_us", "Dwell", "us", 10.0),
+                               ("s", "Duration", "s", 10.0)]),
+    ("lissajous", "Lissajous scan", [("ax_v", "Amplitude X", "v", 0.5), ("ay_v", "Amplitude Y", "v", 0.5),
+                                     ("fx_hz", "Frequency X", "hz", 30.0), ("fy_hz", "Frequency Y", "hz", 20.0),
+                                     ("phase_deg", "Phase", "deg", 90.0), ("dwell_us", "Dwell", "us", 10.0),
+                                     ("s", "Duration", "s", 10.0)]),
+    ("rose", "Rose scan", [("amp_v", "Amplitude", "v", 0.5), ("k", "k (petals)", "n", 3),
+                           ("steps", "Steps", "n", 300), ("dwell_us", "Dwell", "us", 100.0),
+                           ("s", "Duration", "s", 10.0)]),
+]
+GALVO_TITLES = {scan: title for scan, title, _fields in GALVO_SCANS}
+GALVO_DEFAULTS = {f"{scan}_{name}": default
+                  for scan, _title, fields in GALVO_SCANS for name, _label, _kind, default in fields}
+
+
+def galvo_layout(x, y, w, h):
+    """The object's parts as (x, y, w, h) boxes, for a body at (x, y, w, h) — in world
+    units or on screen alike, so drawing, clicking and the port dots agree."""
+    pad = 0.035 * h
+    side = 0.6 * h                                            # the square scan field
+    field = (x + 0.075 * w, y + 0.15 * h, side, side)
+    fx, fy = field[0], field[1]
+    col_x = fx + side + 0.1 * w
+    col_w = x + w - pad - col_x
+    bh, gap = 0.075 * h, 0.012 * h
+    buttons = {name: (col_x, y + 0.5 * h + i * (bh + gap), col_w, bh)
+               for i, name in enumerate(GALVO_BUTTONS)}
+    last_y = y + 0.5 * h + len(GALVO_BUTTONS) * (bh + gap)       # Stop and Zero share the last row
+    half_w = (col_w - gap) / 2
+    buttons["stop"] = (col_x, last_y, half_w, bh)
+    buttons["zero"] = (col_x + half_w + gap, last_y, half_w, bh)
+    return {
+        "pad": pad,
+        "header": (x + pad, y + pad, w - 2 * pad, 0.08 * h),
+        "mode": (x + w - pad - 0.23 * w, y + pad + 0.005 * h, 0.23 * w, 0.07 * h),
+        "field": field,
+        "yslider": (fx + side + 0.03 * w, fy, 0.022 * w, side),
+        "xslider": (fx, fy + side + 0.035 * h, side, 0.022 * w),
+        "xread": (col_x, fy, col_w, 0.11 * h),
+        "yread": (col_x, fy + 0.13 * h, col_w, 0.11 * h),
+        "cal": (col_x, fy + 0.265 * h, col_w, 0.065 * h),
+        "buttons": buttons,
+        "status": (x + pad, y + 0.85 * h, w - 2 * pad, 0.07 * h),
+        "progress": (x + pad, y + 0.93 * h, w - 2 * pad, 0.018 * h),
+        "in": {"x_v": (x, fy + 0.3 * side), "y_v": (x, fy + 0.7 * side)},
+    }
+
+
+def _box_center(box):
+    return box[0] + box[2] / 2, box[1] + box[3] / 2
+
+
+class Galvo(Device):
+    """The galvo scan mirrors (driver: galvo_scanner), driven by the Pulse
+    Streamer's two analog outputs. The square is the whole field the mirrors
+    can reach (±1 V on each axis): the amber crosshair is where the spot is
+    held, and while a scan runs its shape is drawn there. Click or drag in the
+    field to move both axes; the X slider under it and the Y slider beside it
+    move one. Line / Square / Raster start those scans with the settings in the
+    panel (every scan the driver has is there, each with its own Start); Stop
+    ends one, Zero sends the spot to (0, 0) — and every scan ends there, run
+    out or stopped.
+
+    Units: V or µm (the switch in the header — volts by default). It only
+    changes what is shown and typed; the µm/V calibration is this object's. The
+    inputs (x, y — the dots on the left) and outputs are always volts, so a
+    wire never changes meaning. Scan settings are stored in volts too, so a new
+    calibration changes their µm, not the scan. Scans are centred on (0, 0)."""
+
+    TYPE = "galvo"
+    MENU_LABEL = "Add galvo"
+    NAME = "Galvo"
+    DRIVER = "galvo_scanner"
+    DEFAULT_DEVICE = "galvo"
+    SIZE = (360, 300)
+    DOT_COLOR = GALVO_AMBER
+    PROPS = [Prop("mode", "Units", "choice", "V", choices=["V", "µm"], state=True),
+             Prop("um_per_volt", "Calibration", "float", 200.0, min=1e-6, max=1e9, unit="µm/V",
+                  prompt="Calibration: µm of spot travel per volt:"),
+             Prop("clock_channel", "Pixel clock output", "int", -1, min=-1, max=7,
+                  prompt="Digital output (0–7) that ticks at every scan point, -1 = none:"),
+             Prop("address", "Address", "str", "auto",
+                  prompt="The Pulse Streamer's IP address (auto uses pulse_streamer.py's; sim:// to simulate):"),
+             Prop("scan", kind="data", default=dict(GALVO_DEFAULTS), hidden=True)]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._drag = None            # "xy" / "x" / "y" while dragging in the field or a slider
+        self._shown = None           # ([x, y] V, when) dragged to, until the device reports it
+        self._start = None           # (scan, when) asked to start, until the device has its settings
+        self._start_error = ""
+        self._hover = None           # the button under the mouse
+
+    def device_options(self):
+        return {"address": self.address or "auto"}
+
+    # --- Values ---------------------------------------------------------------------------
+    def live(self):
+        return self.connect and self.status() == "ok"
+
+    def readings_now(self):
+        info = self.info() if self.connect else None
+        return info["values"] if info and info.get("status") == "ok" else {}
+
+    def setting(self, key):
+        value = self.scan.get(key) if isinstance(self.scan, dict) else None
+        return float(GALVO_DEFAULTS[key] if value is None else value)
+
+    def held(self):
+        """[x, y] volts the spot is held at (a drag shows at once), or None if unknown."""
+        if self._shown is not None:
+            return list(self._shown[0])
+        v = self.readings_now()
+        if v.get("hold_x_v") is None or v.get("hold_y_v") is None:
+            return None
+        return [float(v["hold_x_v"]), float(v["hold_y_v"])]
+
+    def scanning(self):
+        return bool(self.readings_now().get("scanning"))
+
+    def outputs(self):
+        held = self.held()
+        live = self.live()
+        return {"x_v": held[0] if held else None, "y_v": held[1] if held else None,
+                "scanning": (1.0 if self.scanning() else 0.0) if live else None}
+
+    def gives(self):
+        return [Give("x_v", unit="V"), Give("y_v", unit="V"), Give("scanning")]
+
+    def output_point_of(self, key):
+        c, w, h = self.world_center, self.world_width, self.world_height
+        lay = galvo_layout(c.x - w / 2, c.y - h / 2, w, h)
+        box = {"x_v": lay["xread"], "y_v": lay["yread"], "scanning": lay["status"]}.get(key)
+        return (c.x + w / 2, _box_center(box)[1]) if box else self.center
+
+    def output_point(self):
+        return self.output_point_of("x_v")
+
+    def give_at(self, pos, camera):
+        for key in ("x_v", "y_v", "scanning"):
+            dot = pygame.Vector2(camera.world_to_screen(self.output_point_of(key)))
+            if dot.distance_to(pos) <= max(PORT_REACH, 8 * self.scale * camera.zoom):
+                return key
+        return None
+
+    # --- Units ----------------------------------------------------------------------------
+    def in_um(self):
+        return self.mode == "µm"
+
+    def show(self, volts, kind="v", both=False):
+        """A stored value as text in the current units (`both`: the other one too)."""
+        if volts is None:
+            return "—"
+        k = float(self.um_per_volt)
+        if kind == "speed":
+            v_text, um_text = f"{volts:.4g} V/ms", f"{volts * k:.4g} µm/ms"
+        else:
+            v_text, um_text = f"{volts:.4g} V", f"{volts * k:.4g} µm"
+        main, other = (um_text, v_text) if self.in_um() else (v_text, um_text)
+        return f"{main}  ({other})" if both else main
+
+    def show_field(self, kind, value):
+        if kind in ("v", "speed"):
+            return self.show(value, kind, both=True)
+        if kind == "axis":
+            return "Y" if value >= 0.5 else "X"
+        if kind == "rows":
+            return "serpentine" if value >= 0.5 else "flyback each row"
+        if kind == "s":
+            return "until stopped" if value <= 0 else f"{value:g} s"
+        unit = {"us": " µs", "hz": " Hz", "deg": "°"}.get(kind, "")
+        return f"{value:g}{unit}"
+
+    def toggle_mode(self, app=None):
+        self.mode = "V" if self.in_um() else "µm"
+        if app is not None:
+            app.save()
+
+    def edit_calibration(self, app):
+        def submit(text):
+            try:
+                value = float(text.strip().lower().replace("µm/v", "").replace("um/v", ""))
+            except ValueError:
+                return
+            if value > 0:
+                self.um_per_volt = value
+                app.save()
+        app.ask("Calibration — µm of spot travel per volt:", submit, value=f"{self.um_per_volt:g}")
+
+    # --- Moving the spot -------------------------------------------------------------------
+    def send_position(self, x=None, y=None):
+        """Hold the spot at x / y volts (None: that axis as it is). Stops a scan."""
+        held = self.held() or [0.0, 0.0]
+        target = [held[0] if x is None else max(-1.0, min(1.0, x)),
+                  held[1] if y is None else max(-1.0, min(1.0, y))]
+        self._shown = (target, time.monotonic())
+        for param, value, given in (("x_v", target[0], x), ("y_v", target[1], y)):
+            if given is not None:
+                instruments.client.forget(self.device, param)   # a scan may have moved it since
+                instruments.client.set(self.device, param, value)
+
+    def set_by_hand(self, app, param):
+        axis = "x" if param == "x_v" else "y"
+        held = self.held()
+        current = (held[0] if axis == "x" else held[1]) if held else 0.0
+        unit = "µm" if self.in_um() else "V"
+
+        def submit(text):
+            try:
+                value = float(text.strip().lower().removesuffix("µm").removesuffix("um").removesuffix("v"))
+            except ValueError:
+                return
+            volts = value / float(self.um_per_volt) if self.in_um() else value
+            self.send_position(**{axis: volts})
+        app.ask(f"Hold {axis.upper()} at ({unit}):", submit,
+                value=f"{current * self.um_per_volt:.4g}" if self.in_um() else f"{current:.4g}")
+
+    def zero_spot(self, app):
+        """Spot to (0, 0) — stops a scan, as any move does."""
+        self._start = None
+        self._shown = ([0.0, 0.0], time.monotonic())
+        self.run_action(app, "center")
+
+    # --- Scans -----------------------------------------------------------------------------
+    def start_scan(self, app, scan):
+        """Start once the device has this scan's settings (the client sends actions
+        before param values, so a fresh edit could otherwise start the old scan)."""
+        if not self.live():
+            return
+        self._start, self._start_error = (scan, time.monotonic()), ""
+
+    def stop_scan(self, app):
+        self._start = None
+        self.run_action(app, "stop_scan")
+
+    def _settings_in(self, scan):
+        """True when the device's values for `scan` (and the pixel clock) are ours."""
+        params = (self.info() or {}).get("params", {})
+        keys = [k for k in GALVO_DEFAULTS if k.startswith(scan + "_")] + ["clock_channel"]
+        for key in keys:
+            spec = params.get(key)
+            if spec is None or spec.get("value") is None:
+                return False
+            want = float(self.clock_channel) if key == "clock_channel" else self.setting(key)
+            if spec.get("min") is not None:
+                want = max(spec["min"], want)
+            if spec.get("max") is not None:
+                want = min(spec["max"], want)
+            if abs(float(spec["value"]) - want) > 1e-9 * max(1.0, abs(want)):
+                return False
+        return True
+
+    def tick(self, dt):
+        super().tick(dt)             # linked x / y follow their sources (volts)
+        if self.live():
+            for key in GALVO_DEFAULTS:                       # the client skips repeats
+                instruments.client.set(self.device, key, self.setting(key))
+            instruments.client.set(self.device, "clock_channel", float(self.clock_channel))
+        if self._start is not None:
+            scan, since = self._start
+            if not self.live():
+                self._start = None
+            elif self._settings_in(scan):
+                instruments.client.send({"op": "action", "device": self.device, "name": f"start_{scan}"})
+                self._start = None
+            elif time.monotonic() - since > GALVO_PENDING_SECONDS:
+                self._start = None
+                self._start_error = f"{GALVO_TITLES[scan]} didn't start: the device never took its settings"
+        if self._shown is not None and self._drag is None:
+            reported = self.readings_now()
+            target, since = self._shown
+            if ((reported.get("hold_x_v") is not None and reported.get("hold_y_v") is not None
+                 and abs(reported["hold_x_v"] - target[0]) < 1e-6 and abs(reported["hold_y_v"] - target[1]) < 1e-6)
+                    or time.monotonic() - since > GALVO_SHOWN_SECONDS):
+                self._shown = None
+
+    # --- Inputs ------------------------------------------------------------------------------
+    def takes(self):
+        live = self.live()
+        held = lambda i: (lambda: (self.held() or [None, None])[i])    # noqa: E731
+        return ([Take("x_v", "x", unit="V", current=held(0),
+                      set_by_hand=(lambda app: self.set_by_hand(app, "x_v")) if live else None),
+                 Take("y_v", "y", unit="V", current=held(1),
+                      set_by_hand=(lambda app: self.set_by_hand(app, "y_v")) if live else None)] +
+                [Take(port) for port in self.links if port not in ("x_v", "y_v")])
+
+    def input_point(self, port):
+        c, w, h = self.world_center, self.world_width, self.world_height
+        return galvo_layout(c.x - w / 2, c.y - h / 2, w, h)["in"].get(port, self.center)
+
+    def take_at(self, pos, camera):
+        for port in ("x_v", "y_v"):
+            dot = pygame.Vector2(camera.world_to_screen(self.input_point(port)))
+            if dot.distance_to(pos) <= max(PORT_REACH, 8 * self.scale * camera.zoom):
+                return port
+        return None
+
+    # --- Clicking ------------------------------------------------------------------------------
+    def _screen_layout(self, camera):
+        r = self.screen_rect(camera)
+        return galvo_layout(r.x, r.y, r.width, r.height)
+
+    @staticmethod
+    def _hit(box, pos, grow=0):
+        return pygame.Rect(box).inflate(grow, grow).collidepoint(pos)
+
+    def _button_at(self, pos, lay):
+        for name, box in lay["buttons"].items():
+            if self._hit(box, pos):
+                return name
+        return None
+
+    def hover(self, mouse_pos, mouse_pressed, camera):
+        super().hover(mouse_pos, mouse_pressed, camera)
+        self._hover = self._button_at(mouse_pos, self._screen_layout(camera)) if self.is_hovered else None
+
+    def on_click(self, pos, app):
+        """Input dots link; the unit switch and calibration work any time; the field,
+        sliders and buttons once it's live. Anything else selects as usual."""
+        port = self.take_at(pos, app.camera)
+        if port:
+            self.pick(app, port)
+            return True
+        lay = self._screen_layout(app.camera)
+        if self._hit(lay["mode"], pos):
+            self.toggle_mode(app)
+            return True
+        if self._hit(lay["cal"], pos):
+            self.edit_calibration(app)
+            return True
+        if not self.live():
+            return False
+        button = self._button_at(pos, lay)
+        if button == "stop":
+            self.stop_scan(app)
+            return True
+        if button == "zero":
+            self.zero_spot(app)
+            return True
+        if button:
+            self.start_scan(app, button)
+            return True
+        slider = max(4, lay["xslider"][3] * 2)
+        if self._hit(lay["field"], pos):
+            self._drag = "xy"
+        elif self._hit(lay["xslider"], pos, slider):
+            self._drag = "x"
+        elif self._hit(lay["yslider"], pos, slider):
+            self._drag = "y"
+        else:
+            return False
+        self._drag_to(pos, lay)
+        return True
+
+    def on_drag(self, pos, app):
+        if self._drag:
+            self._drag_to(pos, self._screen_layout(app.camera))
+
+    def on_release(self, pos, app):
+        self._drag = None
+
+    def _drag_to(self, pos, lay):
+        fx, fy, side, _ = lay["field"]
+        x = (pos[0] - (fx + side / 2)) / (side / 2)
+        y = ((fy + side / 2) - pos[1]) / (side / 2)
+        free_x = "x" in self._drag and "x_v" not in self.links
+        free_y = "y" in self._drag and "y_v" not in self.links
+        if free_x or free_y:
+            self.send_position(x=round(x, 4) if free_x else None, y=round(y, 4) if free_y else None)
+
+    # --- Panel ------------------------------------------------------------------------------
+    def edit_setting(self, app, scan, name, label, kind):
+        key = f"{scan}_{name}"
+
+        def store(value):
+            settings = dict(self.scan) if isinstance(self.scan, dict) else {}
+            settings[key] = value
+            self.scan = settings
+            app.save()
+        if kind == "axis" or kind == "rows":
+            store(0.0 if self.setting(key) >= 0.5 else 1.0)
+            return
+        k = float(self.um_per_volt) if self.in_um() and kind in ("v", "speed") else 1.0
+
+        def submit(text):
+            try:
+                value = float(text.strip().split()[0])
+            except (ValueError, IndexError):
+                return
+            store(max(0.0, value / k) if kind != "deg" else value / k)
+        unit = {"v": "µm" if self.in_um() else "V", "speed": "µm/ms" if self.in_um() else "V/ms",
+                "us": "µs", "hz": "Hz", "deg": "°", "s": "s, 0 = until stopped"}.get(kind, "")
+        app.ask(f"{GALVO_TITLES[scan]} — {label.lower()}" + (f" ({unit})" if unit else "") + ":",
+                submit, value=f"{self.setting(key) * k:.6g}")
+
+    def state_rows(self, app):
+        rows = super().state_rows(app)          # the device's message, the running scan
+        held = self.held()
+        rows.append(Row("Held at", f"{self.show(held[0])}, {self.show(held[1])}" if held else "unknown"))
+        rows.append(Row("Units", "µm (V alongside)" if self.in_um() else "V (µm alongside)",
+                        on_click=self.toggle_mode))
+        rows.append(Row("Calibration", f"{self.um_per_volt:g} µm/V", on_click=self.edit_calibration))
+        v = self.readings_now()
+        if v.get("scanning"):
+            total = v.get("total_s")
+            rows.append(Row("Time", f"{v.get('elapsed_s', 0):.1f} s of "
+                                    + (f"{total:.1f} s" if total is not None else "until stopped")))
+        if self._start_error:
+            rows.append(Field("Scan", self._start_error, color=WARN_COLOR))
+        return rows
+
+    def more_sections(self, app):
+        out = []
+        live = self.live()
+        for scan, title, fields in GALVO_SCANS:
+            rows = [Row(label, self.show_field(kind, self.setting(f"{scan}_{name}")),
+                        on_click=lambda app, s=scan, n=name, l=label, k=kind: self.edit_setting(app, s, n, l, k))
+                    for name, label, kind, _default in fields]
+            if live:
+                rows.append(Row(f"Start {title.lower()}", "▶",
+                                on_click=lambda app, s=scan: self.start_scan(app, s), color=(120, 220, 150)))
+            out.append(Section(title, rows, collapsed=scan not in GALVO_BUTTONS))
+        return out
+
+    def actions(self, app):
+        out = []
+        if self.live():
+            if self.scanning():
+                out.append(Btn("Stop scan", self.stop_scan, style="stop"))
+            out.append(Btn("Zero", self.zero_spot))
+        return out + [self.connect_button()]
+
+    # --- Drawing ------------------------------------------------------------------------------
+    def _ink(self, surface, text, size, color, at, anchor="midleft", font="bahnschrift", max_w=None):
+        size = round(size)
+        if size < 8:
+            return None
+        f = get_font(size, font)
+        if max_w is not None:
+            text = clip_text(text, f, max(4, round(max_w)))
+        ts = f.render(text, True, color)
+        r = ts.get_rect(**{anchor: (round(at[0]), round(at[1]))})
+        surface.blit(ts, r)
+        return r
+
+    def draw_shape(self, surface, rect, camera):
+        status = self.status()
+        led_color = DEVICE_STATUS_COLORS.get(status, (110, 110, 120))
+        s = min(rect.width, rect.height)
+        radius = max(2, s // 14)
+        if s < 40:                                   # tiny: a body, a crosshair and the light
+            draw_rect(surface, INPUT_HOUSING, rect, border_radius=radius)
+            pygame.draw.line(surface, GALVO_AMBER, (rect.centerx, rect.y + 2), (rect.centerx, rect.bottom - 2))
+            pygame.draw.line(surface, GALVO_AMBER, (rect.x + 2, rect.centery), (rect.right - 2, rect.centery))
+            pygame.draw.circle(surface, led_color, (rect.right - 3, rect.y + 3), max(1, s // 10))
+            return
+        draw_rect(surface, (14, 14, 18), rect.move(0, max(1, s // 26)), border_radius=radius)
+        draw_rect(surface, INPUT_HOUSING, rect, border_radius=radius)
+        draw_rect(surface, shade(INPUT_HOUSING, 1.35), rect, width=max(1, s // 60), border_radius=radius)
+        lay = galvo_layout(rect.x, rect.y, rect.width, rect.height)
+        live = status == "ok"
+        held = self.held() if live else None
+        values = self.readings_now()
+        scanning = live and bool(values.get("scanning"))
+        h = rect.height
+        k = float(self.um_per_volt)
+
+        # Header: the status light, the name, the unit switch.
+        hx, hy, hw, hh = lay["header"]
+        led_r = max(2, s // 50)
+        pygame.draw.circle(surface, led_color, (round(hx + led_r * 2), round(hy + hh / 2)), led_r)
+        mx, my, mw, mh = lay["mode"]
+        self._ink(surface, self.text or self.NAME, hh * 0.75, (236, 238, 245), (hx + led_r * 5, hy + hh / 2),
+                   max_w=mx - hx - led_r * 6)
+        pill = pygame.Rect(round(mx), round(my), round(mw), round(mh))
+        draw_rect(surface, (68, 68, 65), pill, border_radius=pill.height // 2)
+        half = pygame.Rect(pill.x + 2, pill.y + 2, pill.width // 2 - 2, pill.height - 4)
+        if self.in_um():
+            half.x = pill.centerx
+        draw_rect(surface, (239, 159, 39), half, border_radius=half.height // 2)
+        for label, cx, on in (("V", pill.x + pill.width / 4, not self.in_um()),
+                              ("µm", pill.x + pill.width * 3 / 4, self.in_um())):
+            self._ink(surface, label, mh * 0.62, (65, 36, 2) if on else (180, 178, 169), (cx, pill.centery),
+                       anchor="center")
+
+        # The field: the whole ±1 V square, a grid, the running scan, the held spot.
+        fx, fy, side, _ = lay["field"]
+        field = pygame.Rect(round(fx), round(fy), round(side), round(side))
+        draw_rect(surface, (14, 14, 16), field)
+        for i in range(1, 4):
+            color = (70, 70, 66) if i == 2 else (46, 46, 44)
+            x = field.x + round(field.width * i / 4)
+            y = field.y + round(field.height * i / 4)
+            pygame.draw.line(surface, color, (x, field.y), (x, field.bottom - 1))
+            pygame.draw.line(surface, color, (field.x, y), (field.right - 1, y))
+        draw_rect(surface, (95, 94, 90), field, width=1)
+
+        def to_screen(vx, vy):
+            return (field.x + (vx + 1) / 2 * field.width, field.y + (1 - vy) / 2 * field.height)
+
+        path = values.get("path") if scanning else None
+        if isinstance(path, dict) and len(path.get("x", [])) >= 2:
+            pts = [to_screen(px, py) for px, py in zip(path["x"], path["y"])]
+            pygame.draw.lines(surface, GALVO_PATH, False, pts, max(1, s // 160))
+        reach = f"±{k:.4g} µm" if self.in_um() else "±1 V"
+        self._ink(surface, reach, h * 0.032, (136, 135, 128), (field.x + 4, field.y + 3), anchor="topleft")
+        if held is not None:
+            cx, cy = to_screen(*held)
+            cross = (239, 159, 39) if not scanning else shade(GALVO_AMBER, 0.7)
+            pygame.draw.line(surface, cross, (cx, field.y), (cx, field.bottom - 1), max(1, s // 220))
+            pygame.draw.line(surface, cross, (field.x, cy), (field.right - 1, cy), max(1, s // 220))
+            pygame.draw.circle(surface, GALVO_AMBER, (round(cx), round(cy)), max(2, s // 60))
+        elif live:
+            self._ink(surface, "position unknown — click to set", h * 0.035, (136, 135, 128),
+                       field.center, anchor="center")
+
+        # The sliders: X under the field, Y beside it (ghosted while linked).
+        for axis, box in (("x", lay["xslider"]), ("y", lay["yslider"])):
+            track = pygame.Rect(round(box[0]), round(box[1]), max(2, round(box[2])), max(2, round(box[3])))
+            draw_rect(surface, (68, 68, 65), track, border_radius=min(track.width, track.height) // 2)
+            if held is not None:
+                cx, cy = to_screen(*held)
+                knob = (round(cx), track.centery) if axis == "x" else (track.centerx, round(cy))
+                linked = f"{axis}_v" in self.links
+                pygame.draw.circle(surface, DEVICE_IN_DOT if linked else (241, 239, 232), knob,
+                                   max(3, round(min(track.width, track.height) * 1.1)))
+        self._ink(surface, "X", h * 0.034, (180, 178, 169),
+                   (lay["xslider"][0] - h * 0.03, lay["xslider"][1] + lay["xslider"][3] / 2), anchor="center")
+        self._ink(surface, "Y", h * 0.034, (180, 178, 169),
+                   (lay["yslider"][0] + lay["yslider"][2] / 2, lay["xslider"][1] + lay["xslider"][3] / 2),
+                   anchor="center")
+
+        # Readouts: big in the chosen unit, the other underneath.
+        for axis, box, i in (("X", lay["xread"], 0), ("Y", lay["yread"], 1)):
+            bx, by, bw, bh = box
+            self._ink(surface, axis, bh * 0.28, (136, 135, 128), (bx, by + bh * 0.25))
+            value = held[i] if held is not None else None
+            main = self.show(value) if value is not None else "—"
+            other = (f"{value:.4g} V" if self.in_um() else f"{value * k:.4g} µm") if value is not None else ""
+            self._ink(surface, main, bh * 0.4, GALVO_AMBER, (bx + bw, by + bh * 0.3), anchor="midright",
+                       font="consolas", max_w=bw * 0.85)
+            self._ink(surface, other, bh * 0.26, (136, 135, 128), (bx + bw, by + bh * 0.75), anchor="midright",
+                       font="consolas", max_w=bw)
+        cal = pygame.Rect(*(round(v) for v in lay["cal"]))
+        draw_rect(surface, (68, 68, 65), cal, border_radius=max(2, cal.height // 4))
+        self._ink(surface, f"{k:.4g} µm/V", cal.height * 0.55, (200, 198, 190), (cal.x + cal.height * 0.3, cal.centery),
+                   max_w=cal.width * 0.7)
+        self._ink(surface, "edit", cal.height * 0.5, (136, 135, 128), (cal.right - cal.height * 0.3, cal.centery),
+                   anchor="midright")
+
+        # Buttons: the scan running (or starting) is lit; all grey until it's live.
+        running = None
+        label = str(values.get("scan", ""))
+        for name in GALVO_BUTTONS:
+            if scanning and label.lower().startswith(name):
+                running = name
+        starting = self._start[0] if self._start else None
+        for name, box in lay["buttons"].items():
+            b = pygame.Rect(*(round(v) for v in box))
+            if not live:
+                fill, ink = (60, 60, 58), (130, 130, 124)
+            elif name == "stop":
+                fill, ink = GALVO_STOP, (252, 235, 235)
+            elif name == "zero":
+                fill, ink = (95, 94, 90), (241, 239, 232)
+            else:
+                fill, ink = GALVO_BTN, (225, 245, 238)
+                if name in (running, starting):
+                    fill = (15, 110, 86)
+            if live and self._hover == name:
+                fill = shade(fill, 1.3)
+            draw_rect(surface, fill, b, border_radius=max(2, b.height // 4))
+            if name in (running, starting):
+                draw_rect(surface, GALVO_PATH, b, width=max(1, s // 150), border_radius=max(2, b.height // 4))
+            self._ink(surface, name.capitalize(), b.height * 0.5, ink, b.center, anchor="center")
+
+        # Status line and progress.
+        sx, sy, sw, sh = lay["status"]
+        if not live:
+            text = DEVICE_STATUS_TEXT.get(status, status)
+        elif self._start is not None:
+            text = f"Starting {GALVO_TITLES[self._start[0]].lower()}…"
+        elif scanning:
+            total = values.get("total_s")
+            elapsed = float(values.get("elapsed_s") or 0.0)
+            left = f"{max(0.0, total - elapsed):.1f} s left" if total is not None else "until stopped"
+            text = f"{label} · {left}"
+        elif self._start_error:
+            text = self._start_error
+        else:
+            text = "Holding · no scan running"
+        self._ink(surface, text, sh * 0.6, (180, 178, 169) if not self._start_error or scanning else WARN_COLOR,
+                   (sx, sy + sh / 2), max_w=sw)
+        px, py, pw, ph = lay["progress"]
+        bar = pygame.Rect(round(px), round(py), round(pw), max(2, round(ph)))
+        draw_rect(surface, (68, 68, 65), bar, border_radius=bar.height // 2)
+        if scanning:
+            total = values.get("total_s")
+            frac = min(1.0, float(values.get("elapsed_s") or 0.0) / total) if total else 1.0
+            fill = bar.copy()
+            fill.width = max(1, round(bar.width * frac))
+            draw_rect(surface, GALVO_PATH if total else shade(GALVO_PATH, 0.6), fill, border_radius=bar.height // 2)
+
+        # Ports: x / y inputs on the left, an output dot per output on the right.
+        for port, (wx, wy) in lay["in"].items():
+            at = (round(wx), round(wy))
+            draw_input_dot(surface, at, port in self.links, s)
+            self._ink(surface, port[0], h * 0.03, (136, 135, 128), (at[0] + s // 30, at[1]))
+        out = self.outputs()
+        for key, box in (("x_v", lay["xread"]), ("y_v", lay["yread"]), ("scanning", lay["status"])):
+            lit = out.get(key) is not None and (key != "scanning" or out[key])
+            pygame.draw.circle(surface, (151, 196, 89) if lit else (95, 94, 90),
+                               (rect.right, round(_box_center(box)[1])), max(2, s // 60))
+
+
 def device_class_for(driver):
     """The canvas object for a driver's devices: a Device subclass that names
     this driver in DRIVER (custom look/controls), else the generic Device."""
@@ -7884,8 +8526,11 @@ class InstrumentServer(Thing):
     DOT_COLOR = (120, 220, 150)
     PROPS = [Prop("scale", "Size", "float", 1.0, min=0.25, max=50, unit="×",
                   prompt="Size (1 = normal, 2 = twice as big):"),
+             Prop("reach", "Reach", "float", 800, min=50, unit="units",
+                  prompt="Reach (Connect nearby takes the devices within this distance):"),
              Prop("connect", kind="bool", default=False, hidden=True)]   # Connect pressed (saved)
     STATE_COLORS = {"connected": (90, 220, 120), "connecting": (240, 190, 60), "off": (110, 110, 120)}
+    REACH_COLOR = (120, 220, 150)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -7926,6 +8571,39 @@ class InstrumentServer(Thing):
 
     def disconnect(self, app):
         self._all_off(app)
+
+    # --- Nearby devices: the ones within its reach ring ------------------------------
+    def nearby_devices(self, app):
+        """The Device objects whose centers are within reach, nearest first."""
+        here = pygame.Vector2(self.world_center)
+        found = [(here.distance_to(o.world_center), o) for o in app.scene.objects
+                 if isinstance(o, Device)]
+        return [o for d, o in sorted(found, key=lambda t: t[0]) if d <= self.reach]
+
+    def connect_nearby(self, app):
+        """Connect the server, then each device in reach as if its own Connect
+        were pressed. Copies of one device in the ring don't fight over it: if
+        one of them already has it, it stays; else the nearest one takes it."""
+        if not self.connect:
+            self.connect_now(app)
+        done = set()
+        for o in self.nearby_devices(app):
+            name = o.find_device()
+            if not name or name in done:
+                continue
+            done.add(name)
+            if any(p.connect and p.device == name for p in self.nearby_devices(app)):
+                continue                          # one in the ring already has it
+            o.connect_now(app)
+        app.save()
+
+    def disconnect_nearby(self, app):
+        """Disconnect each device in reach (its view only: the device keeps
+        running). The server link stays."""
+        for o in self.nearby_devices(app):
+            o.connect = False
+            instruments.client.want(o.id, False)
+        app.save()
 
     def stop_server(self, app):
         def stop():
@@ -7976,7 +8654,12 @@ class InstrumentServer(Thing):
 
     def state_rows(self, app):
         client = instruments.client
-        return [Field("Server said", client.last_error, color=WARN_COLOR)] if client.last_error else []
+        nearby = self.nearby_devices(app)
+        on = sum(1 for o in nearby if o.connect)
+        rows = [Field("Nearby", f"{len(nearby)} device{'s' if len(nearby) != 1 else ''} · {on} connected")]
+        if client.last_error:
+            rows.append(Field("Server said", client.last_error, color=WARN_COLOR))
+        return rows
 
     def more_sections(self, app):
         client = instruments.client
@@ -8000,9 +8683,11 @@ class InstrumentServer(Thing):
         return super().info_rows(app) + [Row("Address", f"{instruments.HOST}:{instruments.PORT} (this PC only)")]
 
     def actions(self, app):
+        nearby = [Btn("Connect nearby", self.connect_nearby, style="go"),
+                  Btn("Disconnect nearby", self.disconnect_nearby)]
         if not instruments.client.enabled:
-            return [Btn("Connect", self.connect_now, style="go")]
-        return [Btn("Disconnect all", self.disconnect)]
+            return [Btn("Connect", self.connect_now, style="go")] + nearby
+        return [Btn("Disconnect all", self.disconnect)] + nearby
 
     def menu_items(self, app):
         if instruments.client.connected:
@@ -8010,6 +8695,21 @@ class InstrumentServer(Thing):
         return []
 
     # --- Drawing ----------------------------------------------------------------------
+    def draw(self, surface, camera):
+        if self.is_selected or getattr(self, "is_hovered", False):    # the reach ring
+            center = camera.world_to_screen(self.world_center)
+            r = round(self.reach * camera.zoom)
+            if r > 4:
+                box = pygame.Rect(0, 0, 2 * r, 2 * r)
+                box.center = center
+                layer, area = alpha_layer(surface, box)
+                if layer is not None:
+                    at = (center[0] - area.x, center[1] - area.y)
+                    pygame.draw.circle(layer, (*self.REACH_COLOR, 18), at, r)
+                    pygame.draw.circle(layer, (*self.REACH_COLOR, 110), at, r, 2)
+                    surface.blit(layer, area)
+        super().draw(surface, camera)
+
     def draw_shape(self, surface, rect, camera):
         state = self.state()
         light = self.STATE_COLORS[state]

@@ -686,3 +686,38 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   and label at the peak, SATURATED in the corner. **Auto-scale y** on (default): the axis fits
   each scan (0 to a little over its top); off: it freezes there (Y from / Y to, editable), so
   a growing or fading signal can be watched on a steady scale. Off-screen parts (zoomed far in) skip their text.
+- **Galvo** (`drivers/galvo_scanner.py`, canvas object *Galvo*): the X/Y scan mirrors on the
+  Swabian Pulse Streamer's two analog outputs. Wraps the lab drivers `../hardware drivers/galvo.py`
+  (positions, scan patterns, pixel clock) and `pulse_streamer.py` (the box; its `IP_ADDRESS` is
+  the one place the address is set). Option `address`: `auto` (that address), an IP, or `sim://`
+  (the real driver code against a pretend box that "plays" each sequence for its length).
+  **Everything on the server side is volts**: the lab Galvo is built with `um_per_volt = 1`, so
+  its "µm" are the output volts and its soft limit the box's ±1 V. Params `x_v` / `y_v` hold the
+  spot (both axes go in one write; stops a scan), `clock_channel` (−1 = none), and every scan's
+  settings as `<scan>_<setting>` (`SCANS` in the driver: line, square, raster, polygon,
+  rotating_square, spiral, lissajous, rose; `<scan>_s` is the duration, 0 = until stopped).
+  Actions `start_<scan>`, `stop_scan`, `center`. Readings `hold_x_v` / `hold_y_v` (where the spot
+  sits — params only echo what was *sent*, and a scan ending moves the spot by itself),
+  `scanning`, `scan` (text), `elapsed_s`, `total_s` (absent: until stopped), and `path` (data: the
+  running scan cut to its turning points — a raster is its row ends — at most 800, for drawing).
+  A scan over 1,000,000 points is refused before it's built. Connecting never moves the mirrors
+  (position unknown until something is sent); closing the device centres them and parks the box.
+  **The object** (360 × 300): the whole ±1 V field as a square with a grid — the held spot is an
+  amber crosshair, the running scan's shape is drawn in teal; click / drag in it to move both axes,
+  or drag the X slider under it / Y slider beside it for one. A **V / µm switch** in the header
+  (V by default) and a **µm/V** box (click to type) are display only: the inputs `x` / `y` (dots on
+  the left), the outputs `x_v` / `y_v` / `scanning` (dots on the right) and the stored scan
+  settings are always volts, so a wire never changes meaning and a new calibration changes a
+  scan's µm, not the scan. **Line / Square / Raster** buttons start those scans, **Stop** ends one
+  and **Zero** (beside Stop; also in the panel footer) sends the spot to (0, 0); the panel has a
+  section per scan (those three open, the rest folded), each setting a clickable row typed in the
+  current unit, and its own *Start*. Scans are centred on (0, 0), and **every scan ends at (0, 0)**,
+  run out or stopped — the lab galvo.py's final state, as the old galvo_motion_tests.py did. A
+  scan can move the spot without the canvas sending anything, so before sending a position the
+  object calls `instruments.client.forget(device, param)`: the client skips repeats, and setting
+  the spot back where it was before a scan would otherwise be dropped. **Start waits for the settings**: the client sends actions
+  ahead of param values, so the object sends `start_<scan>` only once the device reports that
+  scan's settings (and the pixel clock) as its own — at most 3 s, else it says so. A status line
+  shows the scan and time left, over a progress bar. Pixel clock output, calibration and address
+  are Settings. Sharing the box with a future digital-pulse device will need a ref-counted
+  registry, like `zaber_stage`'s chain.

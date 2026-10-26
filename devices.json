@@ -77,6 +77,22 @@
       "options": {
         "address": "auto"
       }
+    },
+    {
+      "name": "galvo",
+      "driver": "galvo_scanner",
+      "options": {
+        "address": "auto"
+      }
+    },
+    {
+      "name": "zaber1",
+      "driver": "zaber_stage",
+      "options": {
+        "port": "COM3",
+        "stage": 1,
+        "baud": 115200
+      }
     }
   ]
 }

@@ -267,6 +267,7 @@ screens, but keep inputs left and the output right.
 | Flip mirror, Filter wheel, Zaber | one dot (`up` / `position` / `target`), left — a ring until linked | each reading + setting, center | its own look, on purpose |
 | Excitation filters | `center` / `width`, at its center | one dot (`actual_center`), right, level with the strip | its own look, on purpose |
 | Spectrometer | `integration_ms`: one dot, left, level with the footer — a ring until linked | each reading + setting, center | its own look, on purpose |
+| Galvo | `x` / `y` (volts): a dot each, left, by the field | a dot each for `x_v` / `y_v` (level with their readouts) and `scanning` (level with the status line), right | follows |
 | Every other device (servo, SuperK) | each setting, at its center | each reading + setting, center | its own look, on purpose |
 
 - **Outputs:** `outputs()` → `{name: number or None}` is how values are read; `gives()`
@@ -703,6 +704,12 @@ Real hardware runs outside the canvas. Each device type's canvas object is descr
   lists the server's **devices** (click: place a Device object for it, or go to the one
   already placed) and **drivers** (click: name + port → `add_device`, which the server
   writes to devices.json, then place its object). A Device can *Remove from server*.
+  Its **Reach** prop (world units, default 800) is drawn as a faint ring while it's selected
+  or hovered: **Connect nearby** connects the server and presses Connect on every Device
+  whose center is in the ring (`nearby_devices`, nearest first). When several objects in
+  the ring show one device, one already connected keeps it, else the nearest takes it — so
+  copies don't take control from each other. **Disconnect nearby** turns off just those views
+  (the devices keep running, the link stays). The panel's *Nearby* row counts them.
 - **Per-driver canvas objects:** a `Device` subclass that sets `DRIVER = "<module>"` is used
   for that driver's devices (`device_class_for`) — the place for custom looks / controls.
 - **Connecting is per object now.** `instruments.client.want(key, on)`: the link is open while
