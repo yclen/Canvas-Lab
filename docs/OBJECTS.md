@@ -599,6 +599,31 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   does — letting it fail the read restarted the device, and the restart turned emission off.
   The object shows STARTING… for an unknown state within 30 s of an "on" request (UNKNOWN
   otherwise); the switch is an amber "?" (a click turns emission off). `sim://` ramps for 1.5 s.
+- **Cobolt laser** (`drivers/cobolt_laser.py`, canvas object *Cobolt laser*): Cobolt / HÜBNER
+  06-01 Series lasers (06-MLD / 06-DPL) over their own USB serial port, no Cobolt Monitor (which
+  must be closed: one program per port). The protocol is the owner's manual's (D0951-C §4):
+  115200 baud, CR-terminated both ways, SCPI-style commands in their long form (`STATe?`,
+  `STARt`, `STOP`, `INTerlock?` — 1 = closed, `FAULt:STATe?`, `FAULt:CLEar`,
+  `LASer:ConstantPower:POWer:SETPoint` in mW), 100 ms between commands as Cobolt's pycobolt
+  does. Emission is read from `STATe?`: LaserOn = 1, Standby / Aborted / Fault = 0, and the
+  start-up states (waiting for TECs / key / remote, warming up) give no reading, so the object
+  shows STARTING…. On is `STARt` (`AUTOstart:RESTart` out of Aborted), off is `STOP`
+  (standby; the TECs keep running). **One device per laser**
+  (`device_key = "serial"`, the laser's S/N). Finding it opens no one else's port: Cobolts are
+  USB vendor 25DC and the port's USB serial number *is* the laser's S/N, so port `auto` picks
+  it from the port list (Cobolt Monitor's scan writes to every port and crashed on a non-Cobolt
+  one). The server's port list carries each Cobolt's S/N (`cobolt`), and a new object takes the
+  first plugged-in one no other object shows. Same safety rules as the SuperK: connecting reads
+  the setpoint and changes nothing; emission only by `emission_on` / `emission_off`, refused
+  while the interlock is open or the laser has a fault; off on Disconnect, no clients, and any
+  driver close. Param `power` (mW, 0 to `LASer:POWer:SETPoint:MAX?`, else the model number's —
+  0638-06-01-**0180**-1100 is 180 mW; setting it switches the run mode to ConstantPower first
+  if it isn't). Readings: `emission`, `power_out` (mW), `current` (mA), `interlock_ok`,
+  `wavelength` (from the model number), `hours`, and text `interlock` / `status` / `state` /
+  `run_mode` / `model` / `serial` / `port`. Action `clear_fault` (the object's "Clear fault"
+  shows while the laser is in Fault or the interlock is open). The object is a `SuperK` subclass (same head, switch and STARTING/UNKNOWN logic,
+  via its `power_bar` / `beam_colors` / `header_text` / `recovery_buttons` hooks) with the beam
+  in the laser's color. `sim://` pretends, with a `sim_open_interlock` action.
 - **Flip mirror** (`drivers/flip_mirror.py`, canvas object *Flip mirror*): wraps the lab driver
   `../hardware drivers/flipper.py` (New Focus flipper on an NI 6363 output; nidaqmx). The mirror's
   channel and its up / down path names come from `flipper.SETUP` at connect time (option `mirror`:

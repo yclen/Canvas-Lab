@@ -29,7 +29,8 @@ Protocol: JSON, one object per line, both ways.
                                    readings: {position: {unit}}, values: {...}, options,
                                    actions: ["home", "stop"]}],
                       "drivers": [{module, title, params: [...], readings: [...], error}],
-                      "ports": [{device: "COM11", description, arduino: true}]}
+                      "ports": [{device: "COM11", description, arduino: true,
+                                 cobolt: "32070" (a Cobolt laser's S/N, else "")}]}
     {"op": "readings", "device": ..., "values": {"position": 87.3, ...}}   (each poll)
     {"op": "param", "device": ..., "param": ..., "value": ...}           (after a set)
     {"op": "status", "device": ..., "status": "ok"|"starting"|"error", "message": ...}
@@ -102,7 +103,9 @@ def list_ports():
     except ImportError:
         return []
     return [{"device": p.device, "description": p.description,
-             "arduino": p.vid in (0x2341, 0x2A03)} for p in sorted(lp.comports(), key=lambda p: p.device)]
+             "arduino": p.vid in (0x2341, 0x2A03),
+             "cobolt": str(p.serial_number or "") if p.vid == 0x25DC else ""}   # a Cobolt laser: its S/N
+            for p in sorted(lp.comports(), key=lambda p: p.device)]
 
 
 def list_drivers():

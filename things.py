@@ -6622,7 +6622,23 @@ class SuperK(Device):
         emission = v.get("emission")
         return (None if emission is None else bool(emission), v.get("interlock_ok"),
                 v.get("interlock", ""), v.get("status", ""),
-                info["params"].get("power_level", {}).get("value"))
+                info["params"].get(self.POWER_PARAM, {}).get("value"))
+
+    # --- What a laser built on this one changes (the Cobolt) -------------------------
+    POWER_PARAM = "power_level"
+    HEADER = "SuperK"
+
+    def power_bar(self, power):
+        """(fraction of the power bar filled, its label) for the setpoint."""
+        if power is None:
+            return None, "power —"
+        return power / 100, f"power {power:.1f} %"
+
+    def beam_colors(self):
+        return SK_RAINBOW
+
+    def header_text(self):
+        return self.text or self.HEADER
 
     def live(self):
         return self.connect and self.status() == "ok"
@@ -6677,15 +6693,19 @@ class SuperK(Device):
 
     def actions(self, app):
         out = []
-        emitting, interlock_ok, _i, _s, _p = self.laser_state()
+        emitting, interlock_ok, _i, issues, _p = self.laser_state()
         if self.live():
             if emitting is None or emitting:
                 out.append(Btn("Turn emission OFF", self.toggle_emission, style="stop"))
             else:
                 out.append(Btn("Turn emission ON", self.toggle_emission, style="go"))
-            if interlock_ok == 0:
-                out.append(Btn("Reset interlock", lambda app: self.run_action(app, "reset_interlock")))
+            out += self.recovery_buttons(interlock_ok, issues)
         return out + [self.connect_button()]
+
+    def recovery_buttons(self, interlock_ok, issues):
+        if interlock_ok == 0:
+            return [Btn("Reset interlock", lambda app: self.run_action(app, "reset_interlock"))]
+        return []
 
     # --- Layout (shared by drawing and clicking) -----------------------------------------
     def _layout(self, rect):
@@ -6722,8 +6742,9 @@ class SuperK(Device):
             length = rect.right - body.right
             spread = max(2, round(s * 0.12))
             flicker = 0.85 + 0.15 * math.sin(self._phase * 9)
-            for i, color in enumerate(SK_RAINBOW):
-                off = (i - (len(SK_RAINBOW) - 1) / 2) / (len(SK_RAINBOW) - 1) * spread
+            colors = self.beam_colors()
+            for i, color in enumerate(colors):
+                off = (i - (len(colors) - 1) / 2) / max(1, len(colors) - 1) * spread
                 pygame.draw.line(surface, shade(color, flicker), port, (rect.right, round(port[1] + off)),
                                  max(1, s // 45))
             pygame.draw.line(surface, (255, 255, 255), port, (port[0] + max(4, length // 3), port[1]),
@@ -6743,7 +6764,7 @@ class SuperK(Device):
         size = round(lay["header_h"] * 0.8)
         if size >= 8:
             font = get_font(size, "bahnschrift")
-            ts = font.render(clip_text(self.text or "SuperK", font, body.width - 4 * pad), True, (200, 204, 218))
+            ts = font.render(clip_text(self.header_text(), font, body.width - 4 * pad), True, (200, 204, 218))
             surface.blit(ts, (body.x + pad, led[1] - ts.get_height() // 2))
 
         # Panel: warning triangle, state word, the emission switch.
@@ -6781,12 +6802,13 @@ class SuperK(Device):
             font = get_font(small, "bahnschrift")
             bar = pygame.Rect(panel.x + pad, tri_r.bottom + pad // 2, panel.width - 2 * pad, max(3, small // 2))
             draw_rect(surface, (40, 42, 52), bar, border_radius=max(1, bar.height // 2))
-            if power is not None:
-                draw_rect(surface, (90, 170, 240), (bar.x, bar.y, max(1, round(bar.width * power / 100)), bar.height),
+            fraction, label = self.power_bar(power)
+            if fraction is not None:
+                fill = round(bar.width * min(1.0, max(0.0, fraction)))
+                draw_rect(surface, (90, 170, 240), (bar.x, bar.y, max(1, fill), bar.height),
                           border_radius=max(1, bar.height // 2))
             y = bar.bottom + max(2, small // 4)
-            surface.blit(font.render("power —" if power is None else f"power {power:.1f} %", True,
-                                     (170, 190, 220)), (panel.x + pad, y))
+            surface.blit(font.render(label, True, (170, 190, 220)), (panel.x + pad, y))
             ls = font.render(clip_text(f"interlock: {interlock or '?'}", font, panel.width // 2), True,
                              (150, 152, 166) if interlock_ok else (240, 190, 60))
             surface.blit(ls, (panel.right - pad - ls.get_width(), y))
@@ -6832,6 +6854,88 @@ class SuperK(Device):
         pygame.draw.circle(surface, (240, 240, 244), (kx, sw.centery), knob_r)
         if pending is not None:
             pygame.draw.circle(surface, (240, 190, 60), (kx, sw.centery), knob_r, max(1, knob_r // 4))
+
+
+
+# ---- Cobolt laser: the SuperK's head and switch, one laser line --------------
+class Cobolt(SuperK):
+    """A Cobolt (HÜBNER Photonics) laser, e.g. an 06-MLD diode (driver:
+    cobolt_laser), driven over its own USB serial port — no Cobolt Monitor.
+    It's the SuperK's head with the same safety: emission only through its
+    switch or panel button, showing the laser's real state, refused while the
+    interlock is open or the laser has a fault ("Clear fault" appears then), off
+    on Disconnect and when the canvas closes. The power setpoint (mW, up to the
+    laser's maximum) can be linked; the beam is the laser's color.
+
+    "Serial number" picks the laser — one device per laser, so each of several
+    Cobolts gets its own object. A new one takes the first plugged-in Cobolt
+    no other object shows."""
+
+    TYPE = "cobolt"
+    MENU_LABEL = "Add Cobolt laser"
+    NAME = "Cobolt laser"
+    DRIVER = "cobolt_laser"
+    DEFAULT_DEVICE = "cobolt"
+    PROPS = [Prop("serial", "Serial number", "str", "auto",
+                  prompt="The laser's S/N (on its label or in Cobolt Monitor), or auto for the first one:"),
+             Prop("port", "Port", "str", "auto",
+                  prompt="The laser's COM port (auto finds it by its S/N; sim:// to simulate):")]
+    POWER_PARAM = "power"
+    HEADER = "Cobolt"
+
+    @classmethod
+    def create(cls, app):
+        def make(x, y):
+            obj = cls(x, y)
+            taken = {o.serial for o in app.scene.objects if isinstance(o, Cobolt)}
+            plugged = [p["cobolt"] for p in instruments.client.ports if p.get("cobolt")]
+            obj.serial = next((s for s in plugged if s not in taken), "auto")
+            obj.device = obj.find_device()           # that laser's device
+            return obj
+        app.start_placing(make)
+
+    def device_options(self):
+        return {"serial": self.serial or "auto", "port": self.port or "auto"}
+
+    def is_my_device(self, options):
+        """The driver runs one device per laser: this object's is the one with its S/N."""
+        return str(options.get("serial") or "auto") == (self.serial or "auto")
+
+    def default_device_name(self):
+        return f"{self.DEFAULT_DEVICE}_{self.serial or 'auto'}"
+
+    def _values(self):
+        info = self.info() if self.connect else None
+        return info["values"] if info and info.get("status") == "ok" else {}
+
+    def header_text(self):
+        if self.text:
+            return self.text
+        nm = self._values().get("wavelength")
+        if nm:
+            return f"Cobolt {nm:g} nm"
+        return "Cobolt" if (self.serial or "auto") == "auto" else f"Cobolt {self.serial}"
+
+    def power_bar(self, power):
+        if power is None:
+            return None, "power —"
+        info = self.info() or {}
+        top = info.get("params", {}).get(self.POWER_PARAM, {}).get("max") or 0
+        out = self._values().get("power_out")
+        label = f"power {power:g} mW" + (f" (out {out:.2f})" if out is not None else "")
+        return (power / top if top else None), label
+
+    def beam_colors(self):
+        nm = self._values().get("wavelength")
+        if not nm:
+            return [SK_RED]
+        color = wavelength_rgb(nm)
+        return [shade(color, 0.7), color, shade(color, 0.7)]
+
+    def recovery_buttons(self, interlock_ok, issues):
+        if interlock_ok == 0 or self._values().get("state") == "Fault":
+            return [Btn("Clear fault", lambda app: self.run_action(app, "clear_fault"))]
+        return []
 
 
 
