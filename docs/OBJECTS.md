@@ -713,7 +713,10 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   (pixels averaged for viewing only — saves are never binned), and the integral (a.u.·nm) and peak
   of the binned curve, over all of it or Integrate from – to. The screen's header chip says what's
   shown (LIVE, AVERAGING 3 / 5, COLLECTED, STOPPED, FILE); the device's messages go in a bar at the
-  bottom. The client has `load_spectrum`, `bin_spectrum` and `integrate` for scripts. Outputs
+  bottom. On the plot: drag a band to zoom into those wavelengths (y keeps auto-scaling) or a box
+  to zoom in y too (y then holds), the wheel zooms around the mouse, right-drag pans, a double-click
+  shows it all; the mouse reads off the wavelength and intensity under it. Zooming is only the
+  view — the integral keeps its own range. The client has `load_spectrum`, `bin_spectrum` and `integrate` for scripts. Outputs
   `peak_nm`, `peak`, `total`, `saturated` (raw, before correction, ≥ 0.98). ThorSpectra (or a
   script) must let go of it first.
   **Transfer:** the world sends players all device data whenever it changes, so a scan is packed:

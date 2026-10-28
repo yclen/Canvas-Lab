@@ -24,6 +24,12 @@ INSTRUMENT
                    scan; off, the axis holds where it was (Y from – Y to), and
                    typing either one turns auto-scale off.
   Background       Take background… (block the light first) / Clear.
+THE PLOT
+  Drag a band across it to zoom into those wavelengths (y keeps auto-scaling);
+  drag a box to zoom into it in y too (y then holds, as typing a Y range).
+  The wheel zooms around the mouse, right-drag pans while zoomed, and a
+  double-click shows it all again. The mouse reads off the curve: the
+  wavelength and intensity under it.
 DATA
   Spectrum         Load… a saved spectrum to look at (it replaces the device's
                    on the screen; Back to device, Live or Acquire return).
@@ -95,6 +101,10 @@ FPS = 60
 PENDING_SECONDS = 2.0               # longest a clicked button shows where it was asked to go
 NOTE_SECONDS = 6.0                  # how long a note of ours stays in the status bar
 RATE_WINDOW_S = 5.0                 # scans/s is counted over this long
+MIN_ZOOM_NM = 0.5                   # the narrowest zoom
+ZOOM_STEP = 0.8                     # one wheel notch: this much of the range shown
+DRAG_PX = 6                         # a drag shorter than this is a click
+DOUBLE_CLICK_S = 0.4
 BINS = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64]    # the Bin slider's stops (pixels)
 TABS = [("instrument", "Instrument"), ("data", "Data")]
 
@@ -221,6 +231,11 @@ class App:
         self.binned = (None, None)      # (key, (nm, y)): the shown spectrum, binned
         self.d = None                   # this frame's snapshot of the device
         self.saved_seen = False         # the device's last saved file, as last seen (False: not yet)
+        self.x_zoom = None              # (lo, hi) nm shown, or None: the whole spectrum
+        self.plot_map = None            # (plot rect, lo, hi, ymin, ymax) as last drawn: for the mouse
+        self.box_from = None            # where a drag-to-zoom started (screen px)
+        self.pan_from = None            # (x, x range) where a right-drag pan started
+        self.last_down = (0.0, (0, 0))  # (when, where) of the last click on the plot: double-clicks
 
     # --- The device ---------------------------------------------------------------------
     def status(self):
@@ -447,14 +462,66 @@ class App:
         t = min(1.0, max(0.0, (x - track.x) / max(1, track.width)))
         self.bin = BINS[round(t * (len(BINS) - 1))]
 
+    # --- The x axis: the whole spectrum, or zoomed into part of it --------------------------
+    def full_x_range(self):
+        """The shown spectrum's whole range in nm (before a scan: the device's window)."""
+        data = self.display_data()
+        if data is not None:
+            lo, hi = float(data[1][0]), float(data[1][-1])
+        else:
+            lo, hi = self.setting("min_nm") or 360.0, self.setting("max_nm") or 1000.0
+        return (lo, hi) if hi > lo else (lo, lo + 1.0)
+
+    def x_range(self):
+        """What the plot shows: the zoom, kept inside the spectrum; else all of it."""
+        full = self.full_x_range()
+        if self.x_zoom is None:
+            return full
+        lo, hi = max(self.x_zoom[0], full[0]), min(self.x_zoom[1], full[1])
+        if hi - lo < MIN_ZOOM_NM:                       # the spectrum moved away from it: all again
+            self.x_zoom = None
+            return full
+        return lo, hi
+
+    def set_x_zoom(self, lo, hi):
+        """Zoom to lo .. hi nm (at least MIN_ZOOM_NM); all of it or more: no zoom."""
+        full = self.full_x_range()
+        lo, hi = min(lo, hi), max(lo, hi)
+        if hi - lo < MIN_ZOOM_NM:
+            mid = (lo + hi) / 2
+            lo, hi = mid - MIN_ZOOM_NM / 2, mid + MIN_ZOOM_NM / 2
+        if hi - lo >= full[1] - full[0]:
+            self.x_zoom = None
+            return
+        if lo < full[0]:                                # slide it back inside, keeping its width
+            lo, hi = full[0], full[0] + (hi - lo)
+        elif hi > full[1]:
+            lo, hi = full[1] - (hi - lo), full[1]
+        self.x_zoom = (lo, hi)
+
+    def full_view(self):
+        """Double-click: the whole spectrum, y auto-scaled."""
+        self.x_zoom = None
+        self.set_autoscale(True)
+
+    def nm_at(self, x):
+        """The wavelength under screen column x, by the plot as last drawn (or None)."""
+        if self.plot_map is None:
+            return None
+        plot, lo, hi, _, _ = self.plot_map
+        return lo + (x - plot.x) / max(1, plot.width - 1) * (hi - lo)
+
     # --- The y axis (as the canvas's YScale) ------------------------------------------------
     def auto_y_range(self):
-        """Fitted to what's shown: from 0 (or below, for negative dark pixels)
-        to a little over its top; None before the first scan."""
+        """Fitted to what's shown (the zoomed part, when zoomed): from 0 (or below,
+        for negative dark pixels) to a little over its top; None before the first scan."""
         data = self.display_data()
         if data is None:
             return None
-        y = data[2]
+        _, nm, y = data
+        lo, hi = self.x_range()
+        inside = (nm >= lo) & (nm <= hi)
+        y = y[inside] if np.count_nonzero(inside) >= 2 else np.interp([lo, hi], nm, y)
         low = min(0.0, float(np.min(y)))
         return low, max(float(np.max(y)) * 1.08, low + 1e-9)
 
@@ -522,8 +589,16 @@ class App:
             self.mouse = event.pos
             if self.dragging == "bin":
                 self.set_bin_from_x(event.pos[0])
+            if self.pan_from is not None and self.plot_map is not None:
+                (x0, (lo, hi)), plot = self.pan_from, self.plot_map[0]
+                shift = (x0 - event.pos[0]) / max(1, plot.width - 1) * (hi - lo)
+                self.set_x_zoom(lo + shift, hi + shift)
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             self.dragging = None
+            if self.box_from is not None:
+                self.finish_box(event.pos)
+        elif event.type == pygame.MOUSEBUTTONUP and event.button == 3:
+            self.pan_from = None
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             self.mouse = event.pos
             for rect, callback in reversed(self.hot):
@@ -532,11 +607,49 @@ class App:
                     return
             if self.modal is None:
                 self.commit_edit()                      # a click anywhere else: keep what was typed
+                if self.on_plot(event.pos):
+                    when, where = self.last_down
+                    now = time.monotonic()
+                    if now - when < DOUBLE_CLICK_S and math.dist(where, event.pos) < DRAG_PX:
+                        self.full_view()
+                        self.last_down = (0.0, (0, 0))
+                    else:
+                        self.box_from, self.last_down = event.pos, (now, event.pos)
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+            if self.modal is None and self.on_plot(event.pos) and self.x_zoom is not None:
+                self.pan_from = (event.pos[0], self.x_range())
+        elif event.type == pygame.WINDOWLEAVE:
+            self.mouse = (-1, -1)                       # no cursor readout left behind
+        elif event.type == pygame.MOUSEWHEEL:
+            if self.modal is None and self.on_plot(self.mouse) and event.y:
+                lo, hi = self.x_range()
+                at, k = self.nm_at(self.mouse[0]), ZOOM_STEP ** event.y
+                self.set_x_zoom(at - (at - lo) * k, at + (hi - at) * k)
         elif event.type == pygame.TEXTINPUT and self.editing:
             self.text = event.text if self.fresh else self.text + event.text
             self.fresh = False
         elif event.type == pygame.KEYDOWN:
             self.on_key(event)
+
+    def on_plot(self, pos):
+        return self.plot_map is not None and self.plot_map[0].collidepoint(pos)
+
+    def finish_box(self, pos):
+        """A drag on the plot: zoom to the box. Wide but flat: x only (y keeps
+        auto-scaling); taller too: y as well (fixed, as typing a Y range)."""
+        start, self.box_from = self.box_from, None
+        if self.plot_map is None:
+            return
+        plot, lo, hi, ymin, ymax = self.plot_map
+        x0, x1 = sorted(min(max(x, plot.x), plot.right - 1) for x in (start[0], pos[0]))
+        y0, y1 = sorted(min(max(y, plot.y), plot.bottom - 1) for y in (start[1], pos[1]))
+        if x1 - x0 < DRAG_PX:
+            return
+        self.set_x_zoom(self.nm_at(x0), self.nm_at(x1))
+        if y1 - y0 >= 3 * DRAG_PX:
+            to_v = lambda y: ymax - (y - plot.y) / max(1, plot.height - 1) * (ymax - ymin)    # noqa: E731
+            self.set_autoscale(False)
+            self.y_min, self.y_max = (float(f"{v:.4g}") for v in (to_v(y1), to_v(y0)))
 
     def on_key(self, event):
         ctrl = event.mod & pygame.KMOD_CTRL
@@ -684,6 +797,7 @@ class App:
         return chip.right
 
     def draw_screen(self, surface, screen, status, led_color):
+        self.plot_map = None
         if status != "ok" and self.view is None:
             text = STATUS_TEXT.get(status, status)
             if status == "error" and self.d:
@@ -697,14 +811,9 @@ class App:
         if plot.width < plotting.MIN_PLOT_PX or plot.height < 40:
             return
         data = self.display_data()
-        if data is not None:
-            key, nm, y = data
-            lo, hi = float(nm[0]), float(nm[-1])
-        else:
-            lo, hi = self.setting("min_nm") or 360.0, self.setting("max_nm") or 1000.0
-        if hi <= lo:
-            hi = lo + 1.0
+        lo, hi = self.x_range()
         ymin, ymax = self.y_range()
+        self.plot_map = (plot, lo, hi, ymin, ymax)
         to_x = lambda nm: plot.x + (nm - lo) / (hi - lo) * (plot.width - 1)          # noqa: E731
         to_y = lambda v: plot.y + (ymax - v) / (ymax - ymin) * (plot.height - 1)     # noqa: E731
 
@@ -727,7 +836,8 @@ class App:
             surface.blit(ts, ts.get_rect(midtop=(round(to_x(v)), strip.bottom + 5)))
         unit = f.render("nm", True, AXIS_TEXT)
         surface.blit(unit, unit.get_rect(topright=(plot.right, strip.bottom + 24)))
-        notes = ([] if self.autoscale else ["y fixed  ·  A: auto-scale"]) + \
+        notes = (["zoomed  ·  double-click: all"] if self.x_zoom is not None else []) + \
+                ([] if self.autoscale else ["y fixed  ·  A: auto-scale"]) + \
                 ([f"binned ×{self.bin}"] if self.bin > 1 else [])
         if notes:                                       # under the axis: a scan may run off the top
             ts = f.render("   ·   ".join(notes), True, AXIS_TEXT)
@@ -737,17 +847,19 @@ class App:
             ts = font(20).render("press GO LIVE or ACQUIRE", True, (80, 88, 104))
             surface.blit(ts, ts.get_rect(center=plot.center))
             return
+        key, nm, y = data
 
-        # The integration range, when one is set: a tint between two lines.
+        # The integration range, when one is set: a tint between two lines (the part in view).
         if self.int_lo is not None or self.int_hi is not None:
             a = self.analysis()
-            if a is not None:
-                x0, x1 = round(to_x(a["range"][0])), round(to_x(a["range"][1]))
+            if a is not None and a["range"][1] > lo and a["range"][0] < hi:
+                x0, x1 = (round(to_x(min(max(v, lo), hi))) for v in a["range"])
                 tint = pygame.Surface((max(1, x1 - x0), plot.height), pygame.SRCALPHA)
                 tint.fill((*ACCENT, 26))
                 surface.blit(tint, (x0, plot.y))
-                for xe in (x0, x1):
-                    pygame.draw.line(surface, shade(ACCENT, 0.8), (xe, plot.y), (xe, plot.bottom - 1))
+                for v, xe in zip(a["range"], (x0, x1)):
+                    if lo <= v <= hi:
+                        pygame.draw.line(surface, shade(ACCENT, 0.8), (xe, plot.y), (xe, plot.bottom - 1))
 
         bright = self.view is not None or self.is_live() or self.is_acquiring() or self.values().get("collected")
         image = self.curve.get(key, plot, plot, nm, y, (lo, hi), (ymin, ymax),
@@ -755,14 +867,16 @@ class App:
                                fill_colors=self.column_colors(lo, hi, plot.width), fill_alpha=70 if bright else 45)
         surface.blit(image, plot.topleft)
 
-        # The peak: a marker and its label; SATURATED in the corner.
-        i = int(np.argmax(y))
-        px, py = to_x(float(nm[i])), to_y(float(y[i]))
-        mk = 6
-        top = max(plot.y + mk, round(py) - mk)
-        pygame.draw.polygon(surface, (255, 236, 160), [(px, top + mk), (px - mk, top - mk), (px + mk, top - mk)])
-        ts = f.render(f"{float(nm[i]):.1f} nm", True, (255, 236, 160))
-        surface.blit(ts, ts.get_rect(midbottom=(min(max(px, plot.x + 40), plot.right - 40), top - mk - 2)))
+        # The peak of what's in view: a marker and its label; SATURATED in the corner.
+        inside = (nm >= lo) & (nm <= hi)
+        if inside.any():
+            i = int(np.argmax(np.where(inside, y, -np.inf)))
+            px, py = to_x(float(nm[i])), to_y(float(y[i]))
+            mk = 6
+            top = min(max(plot.y + mk, round(py) - mk), plot.bottom - 1)
+            pygame.draw.polygon(surface, (255, 236, 160), [(px, top + mk), (px - mk, top - mk), (px + mk, top - mk)])
+            ts = f.render(f"{float(nm[i]):.1f} nm", True, (255, 236, 160))
+            surface.blit(ts, ts.get_rect(midbottom=(min(max(px, plot.x + 40), plot.right - 40), top - mk - 2)))
         saturated = (self.view.readings.get("saturated") if self.view is not None
                      else self.values().get("saturated"))
         if saturated:
@@ -770,6 +884,43 @@ class App:
             box = badge.get_rect(topright=(plot.right - 6, plot.y + 6)).inflate(14, 6)
             pygame.draw.rect(surface, SPEC_LIVE, box, border_radius=5)
             surface.blit(badge, badge.get_rect(center=box.center))
+
+        if self.modal is not None:
+            return
+        mx, my = self.mouse
+        if self.box_from is not None:                   # dragging out a zoom: the box (or the band)
+            x0, x1 = sorted(min(max(v, plot.x), plot.right - 1) for v in (self.box_from[0], mx))
+            y0, y1 = sorted(min(max(v, plot.y), plot.bottom - 1) for v in (self.box_from[1], my))
+            if y1 - y0 < 3 * DRAG_PX:
+                y0, y1 = plot.y, plot.bottom - 1
+            if x1 - x0 >= DRAG_PX:
+                box = pygame.Rect(x0, y0, x1 - x0, y1 - y0)
+                tint = pygame.Surface(box.size, pygame.SRCALPHA)
+                tint.fill((255, 255, 255, 22))
+                surface.blit(tint, box.topleft)
+                pygame.draw.rect(surface, (200, 206, 220), box, width=1)
+        elif plot.collidepoint(mx, my):
+            self.draw_cursor(surface, plot, nm, y, lo, hi, to_x, to_y)
+
+    def draw_cursor(self, surface, plot, nm, y, lo, hi, to_x, to_y):
+        """Under the mouse: a line, the curve's point, and its wavelength and intensity."""
+        at = self.nm_at(self.mouse[0])
+        if not nm[0] <= at <= nm[-1]:
+            return
+        v = float(np.interp(at, nm, y))
+        x, py = round(to_x(at)), round(to_y(v))
+        pygame.draw.line(surface, (90, 98, 116), (x, plot.y), (x, plot.bottom - 1))
+        if plot.y <= py < plot.bottom:
+            pygame.draw.circle(surface, SPEC_SCREEN, (x, py), 5)
+            pygame.draw.circle(surface, TITLE, (x, py), 4, width=2)
+        ts = font(15).render(f"{at:.2f} nm   " + (f"{v:,.0f}" if abs(v) >= 1000 else f"{v:.4g}"), True, TITLE)
+        box = ts.get_rect().inflate(14, 8)
+        box.topleft = (x + 10, plot.y + 8)
+        if box.right > plot.right - 4:                  # near the right edge: on the line's left
+            box.topright = (x - 10, plot.y + 8)
+        pygame.draw.rect(surface, (22, 26, 34), box, border_radius=5)
+        pygame.draw.rect(surface, (70, 78, 96), box, width=1, border_radius=5)
+        surface.blit(ts, ts.get_rect(center=box.center))
 
     def rainbow(self, size, lo, hi):
         key = (size, lo, hi)
