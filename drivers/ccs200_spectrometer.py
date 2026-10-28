@@ -13,22 +13,31 @@ devices.json options:
            applies the factory curve (the lab driver's correction_mode; its own
            default is "divide", which came out the wrong way round on the canvas).
 
-params:   integration_ms (0.01 ms - 60 s), scans (1-1000: exposures averaged
-          into each spectrum — noise drops by sqrt(scans), and each spectrum
-          takes scans integration times), min_nm / max_nm (the wavelength
-          window), correction (1 = amplitude correction on, 0 = off).
+params:   integration_ms (0.01 ms - 60 s), scans (1-1000: exposures an
+          acquire averages — noise drops by sqrt(scans)), min_nm / max_nm (the
+          wavelength window), correction (1 = amplitude correction on, 0 = off).
           Changing the integration time or the correction clears the
           background — a dark taken under other settings doesn't fit.
 readings: spectrum (kind "data": the whole curve, for the canvas object to
           draw — see SPECTRUM below), peak_nm, peak, total, saturated (1/0),
-          live (1/0), background (1/0: a dark is being subtracted), points,
-          saved (text: the last file written, relative to experiments/spectra/).
-actions:  go_live, stop, single (one scan), take_background (block the light
+          live (1/0), acquiring (1/0), avg_done / avg_n (an acquire's progress:
+          exposures in the average so far, of how many), collected (1/0: the
+          spectrum is a finished acquire), background (1/0: a dark is being
+          subtracted), points, saved (text: the last file written, relative to
+          experiments/spectra/).
+actions:  go_live, stop, acquire (average `scans` exposures, then stop),
+          single (one exposure, then stop), take_background (block the light
           first), clear_background, save (see SAVING)
 
-Nothing is scanned until go_live (or single): connecting only opens it. While
-live, each poll takes one scan (so a long integration time is also how long
-Stop takes to land). When the last client goes away it stops scanning.
+Nothing is scanned until go_live / acquire / single: connecting only opens it.
+LIVE is a preview: each poll takes one exposure and shows it. ACQUIRE takes
+`scans` exposures one at a time and shows the running average after each poll
+(several short exposures a poll, so 100 x 10 ms isn't held to the poll rate),
+then stops and holds the average: collected. Changing a setting or the
+background mid-acquire starts it over (an average of mixed settings means
+nothing); stop ends it early, keeping the partial average (not collected). A
+long integration time is also how long Stop takes to land. When the last
+client goes away it stops scanning.
 
 SPECTRUM — what goes to the canvas. The world sends every player all device
 data whenever it changes, so a scan is packed small: the intensities as 16-bit
@@ -123,9 +132,10 @@ class CCS200Spectrometer(Driver):
               "max_nm": Param(195, 1017, unit="nm", default=1000.0),
               "correction": Param(0, 1, default=1.0)}
     readings = {"spectrum": Reading(kind="data"), "peak_nm": Reading(unit="nm"), "peak": Reading(),
-                "total": Reading(), "saturated": Reading(), "live": Reading(), "background": Reading(),
+                "total": Reading(), "saturated": Reading(), "live": Reading(), "acquiring": Reading(),
+                "avg_done": Reading(), "avg_n": Reading(), "collected": Reading(), "background": Reading(),
                 "points": Reading(), "saved": Reading(kind="text")}
-    actions = ["go_live", "stop", "single", "take_background", "clear_background", "save"]
+    actions = ["go_live", "stop", "acquire", "single", "take_background", "clear_background", "save"]
     poll_hz = 5          # at most this many scans a second go to the canvas
 
     def open(self):
@@ -154,8 +164,11 @@ class CCS200Spectrometer(Driver):
         self.values.update(integration_ms=round(self.spec.get_integration_time() * 1e3, 4),
                            min_nm=lo_nm, max_nm=hi_nm,
                            correction=1.0 if self.spec.amplitude_correction else 0.0)
-        self.live, self._single, self._seq = False, False, 0
-        self._last = None                    # the last scan, as _scan() keeps it (for save)
+        self.live, self._seq = False, 0
+        self._acq = None                     # an acquire under way: {"n", "done", "sum", "saturated"}
+        self._collected = False              # the spectrum shown is a finished acquire
+        self._progress = (0, 0)              # (avg_done, avg_n) of the last acquire
+        self._last = None                    # the last spectrum, as _publish() keeps it (for save)
         self._saved = ""
         self._window_changed()
         self._readings = self._status_readings()
@@ -178,7 +191,8 @@ class CCS200Spectrometer(Driver):
             self._clear_dark("integration time changed")
 
     def set_scans(self, n):
-        pass                                  # _scan() reads it; a dark fits any number of scans
+        if self._acq is not None:             # mid-acquire: aim for the new count (done already: finish)
+            self._acq["n"] = max(int(n), self._acq["done"] or 1)
 
     def set_min_nm(self, nm):
         if nm >= self.values["max_nm"] - 1:
@@ -204,12 +218,21 @@ class CCS200Spectrometer(Driver):
             value = 1.0 if float(value) >= 0.5 else 0.0
         elif name == "scans":
             value = float(round(float(value)))
+        before = self.values.get(name)
         applied = super().apply(name, value)
         if name == "integration_ms":           # the device quantises it: report what it uses
             self.values[name] = round(self.spec.get_integration_time() * 1e3, 4)
             applied = self.values[name]
+        if name != "scans" and applied != before:
+            self._restart_acquire(f"{name} changed")
         self._readings = self._status_readings(self._readings)
         return applied
+
+    def _restart_acquire(self, why):
+        """Settings moved mid-acquire: the exposures so far don't belong with the next ones."""
+        if self._acq is not None and self._acq["done"]:
+            self._acq.update(done=0, sum=None, saturated=False)
+            print(f"  [ccs200] acquire started over ({why})", flush=True)
 
     def _clear_dark(self, why):
         if self.spec.background is not None:
@@ -218,26 +241,40 @@ class CCS200Spectrometer(Driver):
 
     # --- Actions ----------------------------------------------------------------------
     def go_live(self):
+        self._acq, self._collected = None, False
         self.live = True
+        self._readings = self._status_readings(self._readings)
 
     def stop(self):
         self.live = False
+        self._acq = None                      # an acquire ends here: its partial average stays shown
         self._readings = self._status_readings(self._readings)
 
+    def acquire(self):
+        self._start_acquire(int(self.values.get("scans", 1)))
+
     def single(self):
-        self._single = True
+        self._start_acquire(1)
+
+    def _start_acquire(self, n):
+        self.live, self._collected = False, False
+        self._acq = {"n": max(1, n), "done": 0, "sum": None, "saturated": False}
+        self._progress = (0, self._acq["n"])
+        self._readings = self._status_readings(self._readings)
 
     def take_background(self):
         self.spec.acquire_background(scans=10)
+        self._restart_acquire("background taken")
         self._readings = self._status_readings(self._readings)
 
     def clear_background(self):
         self.spec.clear_background()
+        self._restart_acquire("background cleared")
         self._readings = self._status_readings(self._readings)
 
     def save(self, sample="", notes="", folder=""):
         if self._last is None:
-            raise RuntimeError("nothing to save yet — take a scan (Live or Single) first")
+            raise RuntimeError("nothing to save yet — take a spectrum (Live or Acquire) first")
         scan = self._last
         sample = clean_name(sample) or "spectrum"
         folder = str(folder or "").strip() or f"{scan['time']:%Y-%m-%d}"
@@ -270,27 +307,52 @@ class CCS200Spectrometer(Driver):
 
     def on_no_clients(self):
         self.live = False                     # nobody's watching: stop scanning
+        self._acq = None
 
     # --- Scanning ---------------------------------------------------------------------
     def read(self):
-        if self.live or self._single:
-            self._single = False
-            self._scan()
+        if self._acq is not None:
+            self._acquire_step()
+        elif self.live:
+            y, saturated = self._expose()
+            self._publish(y, 1, saturated)
         return self._readings
 
-    def _scan(self):
-        scans = int(self.values.get("scans", 1))
-        y = np.asarray(self.spec.get_spectrum(scans=scans), dtype=float)
+    def _acquire_step(self):
+        """Add exposures to the acquire's average for up to one poll period (at
+        least one), then show the average so far; the last one stops it."""
+        acq, end = self._acq, time.monotonic() + 1.0 / self.poll_hz
+        while True:
+            y, saturated = self._expose()
+            if acq["sum"] is not None and len(acq["sum"]) != len(y):    # the window moved: start over
+                acq.update(done=0, sum=None, saturated=False)
+            acq["sum"] = y if acq["sum"] is None else acq["sum"] + y
+            acq["done"] += 1
+            acq["saturated"] = acq["saturated"] or saturated
+            if acq["done"] >= acq["n"] or time.monotonic() >= end:
+                break
+        self._progress = (acq["done"], acq["n"])
+        if acq["done"] >= acq["n"]:
+            self._acq, self._collected = None, True
+        self._publish(acq["sum"] / acq["done"], acq["done"], acq["saturated"])
+
+    def _expose(self):
+        """One exposure: (intensities, saturated — any raw pixel at a full well)."""
+        y = np.asarray(self.spec.get_spectrum(), dtype=float)
         if len(y) != len(self._wl):          # the window moved under us (shouldn't): catch up
             self._window_changed()
-        dark = self.spec.background
         raw = y
-        if dark is not None:
+        dark = self.spec.background
+        if dark is not None and len(dark) == len(y):
             raw = raw + dark
         if self._mult is not None:
             raw = raw / self._mult
+        return y, bool(len(raw)) and float(np.max(raw)) >= SATURATED
+
+    def _publish(self, y, scans, saturated):
+        """Show a spectrum (an exposure, or an average of `scans`) and keep it for save."""
+        dark = self.spec.background
         i = int(np.argmax(y)) if len(y) else 0
-        saturated = bool(len(raw)) and float(np.max(raw)) >= SATURATED
         self._seq += 1
         scale, packed = pack(y)
         spectrum = {"seq": self._seq, "n": len(y), "axis": self._axis,
@@ -311,6 +373,9 @@ class CCS200Spectrometer(Driver):
     def _status_readings(self, readings=None):
         out = dict(readings or {})
         out.update(live=1.0 if self.live else 0.0,
+                   acquiring=1.0 if self._acq is not None else 0.0,
+                   avg_done=float(self._progress[0]), avg_n=float(self._progress[1]),
+                   collected=1.0 if self._collected else 0.0,
                    background=0.0 if self.spec.background is None else 1.0,
                    points=float(len(self._wl)))
         if self._saved:                       # text: shown in the object's panel

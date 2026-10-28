@@ -9,16 +9,20 @@ running.
 
     spec = Spectrometer().connect()              # waits for the device to be ready
     spec.set(integration_ms=200, scans=5)        # waits until the device has applied them
-    s = spec.acquire()                           # one fresh spectrum: s.nm, s.y, s.peak_nm …
+    s = spec.acquire()                           # 5 exposures averaged: s.nm, s.y, s.peak_nm …
     path = spec.save(sample="R6G", notes="488 nm, 2 mW")    # -> the CSV written
     spec.close()
+
+    s = load_spectrum(path)                      # a saved file back (s.readings: its header)
+    nm, y = bin_spectrum(s.nm, s.y, 8)           # every 8 pixels averaged into one point
+    area = integrate(nm, y, 600, 700)            # the area under it, 600-700 nm (a.u. x nm)
 
 Settings: integration_ms, scans, min_nm, max_nm, correction (see the driver).
 The spectra here come over packed for display (16-bit, 1/32767 of each scan's
 top); save() has the server write the full-precision scan. Errors raise
 SpectrometerError with the device's own message.
 
-    python spectrometer_client.py            # status, settings and one scan
+    python spectrometer_client.py            # status, settings and one acquire
 """
 
 import base64
@@ -79,10 +83,16 @@ class Spectrometer:
         self._decoded = (None, None)          # (seq, Spectrum): each scan decoded once
 
     # --- Connection ---------------------------------------------------------------------
-    def connect(self, timeout=CONNECT_TIMEOUT_S):
-        """Connect (starting the server if needed) and wait for the device. Returns self."""
+    def start(self):
+        """Begin connecting (starting the server if needed) without waiting:
+        watch status() for "ok". Returns self."""
         self.client.want("spectrometer_client", True)
         self.client.start()
+        return self
+
+    def connect(self, timeout=CONNECT_TIMEOUT_S):
+        """Connect (starting the server if needed) and wait for the device. Returns self."""
+        self.start()
         self._wait(lambda: self.status() in ("ok", "error") or
                    (self.status() == "missing" and self.client.catalog_in),
                    timeout, "the instrument server")
@@ -187,27 +197,39 @@ class Spectrometer:
         """The first scan numbered above `after` (default: the newest now)."""
         after = self.seq() if after is None else after
         if timeout is None:
-            timeout = self._scan_seconds() * 3 + ACTION_TIMEOUT_S
+            timeout = self._exposure_seconds() * 3 + ACTION_TIMEOUT_S
         self._wait(lambda: self.seq() > after, timeout, "a scan")
         return self.latest()
 
-    def acquire(self, timeout=None):
-        """Take one scan with the current settings and return it (a fresh one,
-        even while live)."""
+    def acquire(self, scans=None, timeout=None):
+        """Average `scans` exposures (default: the scans setting; scans=1 is
+        one fresh exposure) and return the result. Stops Live; the device
+        holds the result afterwards (readings: collected)."""
+        if scans is not None:
+            self.set(scans=scans)
+        n = int(self.settings().get("scans", 1))
         after = self.seq()
-        if not self.is_live():
-            self.action("single")
-        else:
-            after = self.wait_scan(after, timeout).seq    # one already under way may predate the settings
-        return self.wait_scan(after, timeout)
+        self.action("acquire")
+        if timeout is None:
+            timeout = self._exposure_seconds() * n * 2 + ACTION_TIMEOUT_S
 
-    def _scan_seconds(self):
-        s = self.settings()
-        return s.get("integration_ms", 100) / 1e3 * s.get("scans", 1)
+        def done():
+            r = self.readings()
+            return self.seq() > after and r.get("collected") and not r.get("acquiring")
+        self._wait(done, timeout, f"an acquire of {n} scans")
+        return self.latest()
+
+    def progress(self):
+        """(exposures averaged so far, of how many) of the acquire under way or last finished."""
+        r = self.readings()
+        return int(r.get("avg_done") or 0), int(r.get("avg_n") or 0)
+
+    def _exposure_seconds(self):
+        return self.settings().get("integration_ms", 100) / 1e3
 
     # --- Actions ------------------------------------------------------------------------
     def action(self, name, **args):
-        """Run a driver action (go_live, stop, single, take_background,
+        """Run a driver action (go_live, stop, acquire, single, take_background,
         clear_background, save) — queued, not waited for."""
         if name not in self._info().get("actions", []):
             raise SpectrometerError(f"no action {name!r}")
@@ -225,16 +247,18 @@ class Spectrometer:
             self._wait(self.is_live, ACTION_TIMEOUT_S, "live")
 
     def stop(self, wait=True):
-        """Stop scanning; lands once the scan under way ends (with wait, return then)."""
+        """Stop Live or an acquire (keeping its partial average); lands once the
+        exposure under way ends (with wait, return then)."""
         self.action("stop")
         if wait:
-            self._wait(lambda: not self.is_live(), self._scan_seconds() + ACTION_TIMEOUT_S, "the stop")
+            self._wait(lambda: not self.is_live() and not self.readings().get("acquiring"),
+                       self._exposure_seconds() + ACTION_TIMEOUT_S, "the stop")
 
     def take_background(self, timeout=None):
         """Store a dark (block the light first!): 10 scans, subtracted from every scan after."""
         self.action("take_background")
         if timeout is None:
-            timeout = self._scan_seconds() / max(1, self.settings().get("scans", 1)) * 10 * 2 + ACTION_TIMEOUT_S
+            timeout = self._exposure_seconds() * 10 * 2 + ACTION_TIMEOUT_S
         self._wait(lambda: self.readings().get("background"), timeout, "the background")
 
     def clear_background(self):
@@ -281,6 +305,62 @@ def close_to(a, b):
 def spectra_dir():
     """Where saves go: experiments/spectra/ (the driver's DATA_DIR)."""
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "experiments", "spectra")
+
+
+# --- Saved spectra and analysis -------------------------------------------------------------
+def load_spectrum(path):
+    """A spectrum the driver saved (see its SAVING) -> Spectrum: nm, y, and the
+    header's "# key: value" lines as readings (numbers as floats), plus "file"."""
+    meta, rows, header = {"file": os.path.basename(path)}, [], None
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("#"):
+                key, sep, value = line[1:].partition(":")
+                if sep and key.strip() and " " not in key.strip():
+                    try:
+                        meta[key.strip()] = float(value)
+                    except ValueError:
+                        meta[key.strip()] = value.strip()
+            elif header is None:
+                header = [h.strip() for h in line.split(",")]
+            else:
+                rows.append(line.split(","))
+    if header is None or not rows or len(header) < 2:
+        raise SpectrometerError(f"{os.path.basename(path)}: no wavelength / intensity columns")
+    try:
+        data = np.array([[float(v) for v in row[:2]] for row in rows])
+    except ValueError as e:
+        raise SpectrometerError(f"{os.path.basename(path)}: {e}") from None
+    return Spectrum(data[:, 0], data[:, 1], 0, meta)
+
+
+def bin_spectrum(nm, y, n):
+    """Every n neighbouring pixels averaged into one point (the last bin may be
+    smaller). n = 1: unchanged. For viewing — saved data is never binned."""
+    n = max(1, int(n))
+    nm, y = np.asarray(nm, float), np.asarray(y, float)
+    if n == 1 or len(y) < 2:
+        return nm, y
+    starts = np.arange(0, len(y), n)
+    counts = np.diff(np.append(starts, len(y)))
+    return np.add.reduceat(nm, starts) / counts, np.add.reduceat(y, starts) / counts
+
+
+def integrate(nm, y, lo=None, hi=None):
+    """The area under y from lo to hi nm (default: all of it), trapezoids, the
+    ends interpolated exactly at lo / hi. Units: y's units x nm."""
+    nm, y = np.asarray(nm, float), np.asarray(y, float)
+    lo = nm[0] if lo is None else max(float(lo), nm[0])
+    hi = nm[-1] if hi is None else min(float(hi), nm[-1])
+    if len(nm) < 2 or hi <= lo:
+        return 0.0
+    inside = (nm > lo) & (nm < hi)
+    xs = np.concatenate(([lo], nm[inside], [hi]))
+    ys = np.concatenate(([np.interp(lo, nm, y)], y[inside], [np.interp(hi, nm, y)]))
+    return float(np.trapezoid(ys, xs))
 
 
 if __name__ == "__main__":

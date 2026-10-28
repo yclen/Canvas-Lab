@@ -91,6 +91,27 @@ def data_range(values, log=False, pad=0.05):
     return lo - margin, hi + margin
 
 
+# --- Wavelength colors (the Spectrometer, the excitation filters, the spectrometer GUI) --
+def wavelength_rgb(nm):
+    """Roughly the color of light at nm (380-750 nm); a dim grey outside it."""
+    if nm < 380 or nm > 750:
+        return (70, 72, 84)
+    if nm < 440:
+        r, g, b = (440 - nm) / 60, 0.0, 1.0
+    elif nm < 490:
+        r, g, b = 0.0, (nm - 440) / 50, 1.0
+    elif nm < 510:
+        r, g, b = 0.0, 1.0, (510 - nm) / 20
+    elif nm < 580:
+        r, g, b = (nm - 510) / 70, 1.0, 0.0
+    elif nm < 645:
+        r, g, b = 1.0, (645 - nm) / 65, 0.0
+    else:
+        r, g, b = 1.0, 0.0, 0.0
+    fade = 0.3 + 0.7 * (nm - 380) / 40 if nm < 420 else 0.3 + 0.7 * (750 - nm) / 50 if nm > 700 else 1.0
+    return tuple(int(255 * (c * fade) ** 0.8) for c in (r, g, b))
+
+
 # --- Packing for the world --------------------------------------------------------------
 def pack_floats(values):
     """Floats -> base64 text (float32, little-endian; NaN kept)."""

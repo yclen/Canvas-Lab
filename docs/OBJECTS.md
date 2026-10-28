@@ -694,15 +694,26 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   It's shown on the object and clamped to 0.01 – 60000 ms. `min_nm` / `max_nm`, `correction` (1/0)
   are **Settings**. All are sent by the object and re-sent after a server restart; changing
   integration or correction clears the background (so a slider dragged across it clears it too) (a dark under other settings doesn't fit). Take background…
-  (block the light: 10 scans averaged) / Clear background. The driver also has `scans` (1 – 1000
-  exposures averaged per spectrum; not set by the object). **Save spectrum** writes the last scan
+  (block the light: 10 scans averaged) / Clear background. Live is a preview, one exposure at a
+  time; the driver's `acquire` action averages `scans` (1 – 1000; not set by the object) exposures
+  one by one, reporting `avg_done` / `avg_n`, then stops and holds the average (`collected`) — the
+  object's Single scan is an acquire of 1. **Save spectrum** writes the last scan
   at full precision to `experiments/spectra/<date>/spectrum_<NNN>.csv` (on the PC running the
   server): `# key: value` header lines with the settings it was taken with, then wavelength_nm,
   intensity (+ background when one was subtracted); each save adds a row to that folder's
   `spectra_log.csv`. The `save` action takes `sample`, `notes`, `folder` args (see the driver).
   Scripts (and the spectrometer GUI) use `spectrometer_client.py` — `Spectrometer().connect()`,
   `set(...)` (waits until applied), `acquire()`, `take_background()`, `save(sample=…)` — over
-  their own server connection, alongside the canvas; `decode_spectrum` lives there too. Outputs
+  their own server connection, alongside the canvas; `decode_spectrum` lives there too.
+  `spectrometer_gui.py` is a window of its own in the object's look (pygame; `plotting.py` draws
+  the curve, `wavelength_rgb` lives there now), in two tabs. *Instrument*: GO LIVE (Space), ACQUIRE
+  ×N (a bar fills 1 / N … N / N; click to stop early), the settings (click, type, Enter / Tab;
+  amber until applied), Auto-scale y (**A**; the object's YScale behavior), background, readings.
+  *Data*: Load… a saved spectrum to view, Save (name, notes; **Ctrl+S**), Open folder, a Bin slider
+  (pixels averaged for viewing only — saves are never binned), and the integral (a.u.·nm) and peak
+  of the binned curve, over all of it or Integrate from – to. The screen's header chip says what's
+  shown (LIVE, AVERAGING 3 / 5, COLLECTED, STOPPED, FILE); the device's messages go in a bar at the
+  bottom. The client has `load_spectrum`, `bin_spectrum` and `integrate` for scripts. Outputs
   `peak_nm`, `peak`, `total`, `saturated` (raw, before correction, ≥ 0.98). ThorSpectra (or a
   script) must let go of it first.
   **Transfer:** the world sends players all device data whenever it changes, so a scan is packed:
@@ -718,6 +729,16 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   and label at the peak, SATURATED in the corner. **Auto-scale y** on (default): the axis fits
   each scan (0 to a little over its top); off: it freezes there (Y from / Y to, editable), so
   a growing or fading signal can be watched on a steady scale. Off-screen parts (zoomed far in) skip their text.
+- **Spectrometer app** (canvas object, Devices): a launcher for `spectrometer_gui.py` — the app's
+  icon (`assets/spectrometer.png` / `.ico`, from a real spectrum, the curve thickened to read at
+  taskbar size), its name and state, and a round button: **▶** (green) opens the app on the PC
+  running the world (`pythonw`, no console; output to `saves/spectrometer_app.log`), **✕** (red)
+  closes it — politely (`taskkill`, as its own ✕ would), outright if it's still there after 5 s;
+  amber with a turning arc while it starts / closes. Closing the window by hand works too (the
+  object shows ▶ again); an error exit shows on the object and in the panel. Settings: Size,
+  Device (passed as `--device`). The process id is saved, so after a canvas restart it still
+  knows its app; a saved id is only ever acted on while it's a python(w).exe. The app sets its
+  own taskbar identity (`Yaakov.SpectrometerApp`) so Windows shows its icon, not Python's.
 - **Galvo** (`drivers/galvo_scanner.py`, canvas object *Galvo*): the X/Y scan mirrors on the
   Swabian Pulse Streamer's two analog outputs. Wraps the lab drivers `../hardware drivers/galvo.py`
   (positions, scan patterns, pixel clock) and `pulse_streamer.py` (the box; its `IP_ADDRESS` is

@@ -35,6 +35,10 @@ The window opens to a **home screen**:
 The instrument server (`instrument_server.py`, the hardware) starts on its own when a device
 object connects.
 
+The spectrometer also has a window of its own, next to (or without) the canvas:
+`python spectrometer_gui.py` — live preview, averaged acquires, saving, loading, binning and integrals
+(or place a *Spectrometer app* object on the canvas: its ▶ opens the window, ✕ closes it).
+
 ## Controls
 
 | | |
@@ -59,6 +63,7 @@ object connects.
 | `things.py` | the catalog of object types |
 | `world_server.py`, `world_link.py` | the world as its own program, and the link to player windows |
 | `instrument_server.py`, `instruments.py`, `drivers/`, `devices.json` | lab hardware |
+| `spectrometer_gui.py`, `spectrometer_client.py` | the spectrometer's own window, and its client for scripts |
 | `expressions.py` | the safe equation evaluator (Function objects) |
 | `scripts/`, `calibration/` | calibration procedures and their results |
 | `assets/` | icons (window, taskbar, world) |

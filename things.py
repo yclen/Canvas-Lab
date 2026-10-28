@@ -64,7 +64,7 @@ from canvas import (OBJECT_TYPES, PORT_REACH, SAVES_DIR, WARN_COLOR, Btn, Canvas
                     Scene, ScrollList, Section, Stepper, Take, Thing, _remap_ids, alpha_layer, clip_text, draw_arc,
                     draw_rect, font_px, format_value, get_font, group_bounds, change_machines, new_id,
                     object_from_dict, panel_button, run_action, save_machine, short_name)
-from plotting import nice_step
+from plotting import nice_step, wavelength_rgb
 from world_link import world_time
 
 
@@ -6950,26 +6950,6 @@ SPEC_MIN_PLOT_PX = 48                # a plot narrower than this shows a blank s
 SPEC_PENDING_SECONDS = 2.0           # longest a clicked Live button shows where it was asked to go
 
 
-def wavelength_rgb(nm):
-    """Roughly the color of light at nm (380-750 nm); a dim grey outside it."""
-    if nm < 380 or nm > 750:
-        return (70, 72, 84)
-    if nm < 440:
-        r, g, b = (440 - nm) / 60, 0.0, 1.0
-    elif nm < 490:
-        r, g, b = 0.0, (nm - 440) / 50, 1.0
-    elif nm < 510:
-        r, g, b = 0.0, 1.0, (510 - nm) / 20
-    elif nm < 580:
-        r, g, b = (nm - 510) / 70, 1.0, 0.0
-    elif nm < 645:
-        r, g, b = 1.0, (645 - nm) / 65, 0.0
-    else:
-        r, g, b = 1.0, 0.0, 0.0
-    fade = 0.3 + 0.7 * (nm - 380) / 40 if nm < 420 else 0.3 + 0.7 * (750 - nm) / 50 if nm > 700 else 1.0
-    return tuple(int(255 * (c * fade) ** 0.8) for c in (r, g, b))
-
-
 from spectrometer_client import decode_spectrum  # noqa: E402 — a driver's packed spectrum -> (nm, y)
 
 
@@ -7411,6 +7391,270 @@ class Spectrometer(YScale, Device):
                 if not r.colliderect(unit.inflate(size // 2, 0)):
                     surface.blit(ts, r)
 
+
+# ---- Spectrometer app: launches spectrometer_gui.py ------------------------------
+APP_GUI_SCRIPT = os.path.join(APP_DIR, "spectrometer_gui.py")
+APP_ICON = os.path.join(APP_DIR, "assets", "spectrometer.png")
+APP_LOG = os.path.join(SAVES_DIR, "spectrometer_app.log")   # the app's output (it has no console)
+APP_CHECK_SECONDS = 0.5             # how often the world looks whether the app is still open
+APP_CLOSE_GRACE_SECONDS = 5.0       # asked to close, it gets this long before it's ended outright
+APP_STATE_COLORS = {"open": (90, 220, 120), "starting": (240, 190, 60), "closing": (240, 190, 60),
+                    "closed": (110, 110, 120)}
+_app_icons = {}                     # size -> the icon scaled (module-level: never sent to players)
+
+
+def windowed_python():
+    """pythonw.exe (no console window) next to this Python, else python.exe."""
+    folder = os.path.dirname(sys.executable)
+    for name in ("pythonw.exe", "python.exe"):
+        if os.path.exists(os.path.join(folder, name)):
+            return os.path.join(folder, name)
+    return sys.executable
+
+
+def is_python_process(pid):
+    """Is `pid` a python(w).exe? A pid saved before a restart may since belong
+    to something else — never close that."""
+    if os.name != "nt":
+        return pid_alive(pid)
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.windll.kernel32
+    handle = kernel.OpenProcess(0x1000, False, int(pid))         # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return False
+        return os.path.basename(buf.value).lower() in ("python.exe", "pythonw.exe")
+    finally:
+        kernel.CloseHandle(handle)
+
+
+class _AppWatch:
+    """The world's bookkeeping for a Spectrometer app object (not sent, not saved)."""
+
+    def __init__(self):
+        self.proc = None             # the Popen of the app this session started
+        self.next_check = 0.0
+        self.close_asked = None      # when Close was pressed (monotonic), until it's gone
+
+
+class SpectrometerApp(Thing):
+    """A launcher for the spectrometer's own window (spectrometer_gui.py): the
+    app's icon, and a round button — ▶ (green) opens it on the PC running the
+    world, ✕ (red) closes it. Closing it there by hand works too: the object
+    sees it and shows ▶ again. Close asks the window to close (as its own ✕
+    would), and ends it outright if it hasn't after a few seconds. The app's
+    output goes to saves/spectrometer_app.log (it runs without a console), and
+    the object says so if it ends with an error. It knows its app across a
+    canvas restart (by the process id, checked to still be Python)."""
+
+    TYPE = "spectrometer_app"
+    MENU_LABEL = "Add spectrometer app"
+    NAME = "Spectrometer app"
+    CATEGORY = "Devices"
+    SIZE = (270, 84)
+    DOT_COLOR = (90, 220, 120)
+    PROPS = [Prop("scale", "Size", "float", 1.0, min=0.25, max=50, unit="×",
+                  prompt="Size (1 = normal, 2 = twice as big):"),
+             Prop("device", "Device", "str", Spectrometer.DEFAULT_DEVICE,
+                  prompt="The spectrometer's name on the instrument server:"),
+             Prop("pid", kind="data", default=None, hidden=True)]      # the open app's process (saved)
+    COPY_SKIP = ("pid",)            # a copy launches its own
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.app_state = "closed"   # closed / starting / open / closing — sent to players
+        self.problem = ""           # why it couldn't start, or how it ended
+        self._watch = _AppWatch()
+        self._button_hover = False
+
+    # --- The app (in the world) -----------------------------------------------------------
+    def is_open(self):
+        return self.app_state in ("starting", "open", "closing")
+
+    def tick(self, dt):
+        w = self._watch
+        now = time.monotonic()
+        if now < w.next_check:
+            return
+        w.next_check = now + APP_CHECK_SECONDS
+        if w.proc is not None:
+            code = w.proc.poll()
+            alive = code is None
+        else:
+            code = None
+            alive = self.pid is not None and pid_alive(self.pid) and is_python_process(self.pid)
+        if alive:
+            if w.close_asked is not None and now - w.close_asked > APP_CLOSE_GRACE_SECONDS:
+                self._end(force=True)                 # didn't close when asked: end it
+            self.app_state = "closing" if w.close_asked is not None else "open"
+            return
+        if self.pid is not None or w.proc is not None:  # it's gone: closed here or by hand
+            if code not in (None, 0) and w.close_asked is None:
+                self.problem = f"the app ended with an error (exit code {code}) — see saves/spectrometer_app.log"
+            w.proc, w.close_asked = None, None
+            self.pid = None
+            self._save(None)
+        self.app_state = "closed"
+
+    def open_app(self, app):
+        if self.is_open():
+            return
+        try:
+            os.makedirs(SAVES_DIR, exist_ok=True)
+            with open(APP_LOG, "w", encoding="utf-8") as log:
+                self._watch.proc = subprocess.Popen(
+                    [windowed_python(), APP_GUI_SCRIPT, "--device", self.device or Spectrometer.DEFAULT_DEVICE],
+                    cwd=APP_DIR, stdout=log, stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as e:
+            self.problem = f"couldn't start it: {e}"
+            return
+        self.pid, self.problem = self._watch.proc.pid, ""
+        self.app_state = "starting"
+        self._watch.close_asked, self._watch.next_check = None, time.monotonic() + 1.0
+        self._save(app)
+
+    def close_app(self, app):
+        if not self.is_open() or self.pid is None:
+            return
+        self._watch.close_asked = time.monotonic()
+        self.app_state = "closing"
+        self._end(force=False)
+
+    def _end(self, force):
+        """Ask the app's window to close (force: end the process)."""
+        w = self._watch
+        if w.proc is None and not is_python_process(self.pid):
+            return
+        if force and w.proc is not None:
+            w.proc.kill()
+            return
+        args = ["taskkill", "/PID", str(self.pid)] + (["/F"] if force else [])
+        try:
+            subprocess.run(args, capture_output=True, timeout=5,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.problem = f"couldn't close it: {e}"
+
+    def toggle(self, app):
+        if self.app_state in ("starting", "closing"):
+            return                                    # wait for it
+        (self.close_app if self.is_open() else self.open_app)(app)
+
+    def on_removed(self):
+        if self.is_open():
+            self.close_app(None)
+
+    # --- The panel ------------------------------------------------------------------------
+    def state_rows(self, app):
+        rows = super().state_rows(app)
+        rows.append(Row("App", {"open": "open", "starting": "starting…", "closing": "closing…"}
+                        .get(self.app_state, "closed")))
+        if self.problem:
+            rows.append(Field("Note", self.problem, color=WARN_COLOR))
+        return rows
+
+    def actions(self, app):
+        if self.is_open():
+            return [Btn("Close app", self.close_app, style="stop", enabled=self.app_state == "open")]
+        return [Btn("Open app", self.open_app, style="go")]
+
+    # --- On the canvas -------------------------------------------------------------------
+    def _layout(self, rect):
+        s = rect.height
+        pad = max(2, round(s * 0.14))
+        icon = pygame.Rect(rect.x + pad, rect.y + pad, s - 2 * pad, s - 2 * pad)
+        d = round(s * 0.56)
+        button = pygame.Rect(0, 0, d, d)
+        button.midright = (rect.right - pad, rect.centery)
+        return {"s": s, "pad": pad, "icon": icon, "button": button}
+
+    def hover(self, mouse_pos, mouse_pressed, camera):
+        super().hover(mouse_pos, mouse_pressed, camera)
+        self._button_hover = (self.is_hovered and
+                              self._layout(self.screen_rect(camera))["button"].collidepoint(mouse_pos))
+
+    def on_click(self, pos, app):
+        """A click on the round button opens / closes the app (and doesn't select)."""
+        button = self._layout(self.screen_rect(app.camera))["button"]
+        if pygame.Vector2(pos).distance_to(button.center) <= button.width * 0.6:
+            self.toggle(app)
+            return True
+        return False
+
+    def draw_shape(self, surface, rect, camera):
+        lay = self._layout(rect)
+        s, pad = lay["s"], lay["pad"]
+        radius = max(2, s // 6)
+        draw_rect(surface, (12, 12, 16), rect.move(0, max(1, s // 30)), border_radius=radius)
+        draw_rect(surface, SCRIPT_BODY, rect, border_radius=radius)
+        draw_rect(surface, shade(SCRIPT_BODY, 1.6), rect, width=max(1, s // 50), border_radius=radius)
+        state_color = APP_STATE_COLORS.get(self.app_state, (110, 110, 120))
+        if s < 20:                                    # tiny: the box and its state
+            pygame.draw.circle(surface, state_color, rect.center, max(1, s // 4))
+            return
+        seen = surface.get_clip()
+
+        # The app's icon.
+        icon = lay["icon"]
+        if icon.width >= 8 and seen.colliderect(icon):
+            if icon.width <= 512:
+                img = _app_icons.get(icon.width)
+                if img is None:
+                    try:
+                        img = pygame.transform.smoothscale(pygame.image.load(APP_ICON).convert(), icon.size)
+                    except (pygame.error, FileNotFoundError):
+                        img = False
+                    if len(_app_icons) > 40:
+                        _app_icons.clear()
+                    _app_icons[icon.width] = img
+                if img:
+                    surface.blit(img, icon)
+            draw_rect(surface, (8, 8, 10), icon, width=max(1, s // 60), border_radius=max(2, s // 14))
+
+        # The name and the state.
+        button = lay["button"]
+        text_x = icon.right + pad
+        room = button.x - pad - text_x
+        size = round(s * 0.2)
+        if size >= 8 and room > 20:
+            font = get_font(size, "bahnschrift")
+            ts = font.render(clip_text(self.text or "Spectrometer", font, room), True, (214, 218, 230))
+            surface.blit(ts, ts.get_rect(bottomleft=(text_x, rect.centery)))
+            note = {"open": "open", "starting": "starting…", "closing": "closing…"}.get(self.app_state, "closed")
+            small = get_font(max(8, round(size * 0.78)), "bahnschrift")
+            color = WARN_COLOR if self.problem and not self.is_open() else shade(state_color, 1.1)
+            ns = small.render(clip_text("error — see panel" if self.problem and not self.is_open() else note,
+                                        small, room), True, color)
+            surface.blit(ns, ns.get_rect(topleft=(text_x, rect.centery + max(1, s // 30))))
+
+        # The button: ▶ to open, ✕ to close (amber while it's on its way).
+        if seen.colliderect(button):
+            busy = self.app_state in ("starting", "closing")
+            fill = (240, 190, 60) if busy else (200, 60, 55) if self.is_open() else (40, 150, 85)
+            if self._button_hover and not busy:
+                fill = shade(fill, 1.2)
+            r = button.width // 2
+            pygame.draw.circle(surface, (8, 8, 10), (button.centerx, button.centery + max(1, s // 40)), r)
+            pygame.draw.circle(surface, fill, button.center, r)
+            pygame.draw.circle(surface, shade(fill, 0.6), button.center, r, max(1, s // 45))
+            cx, cy, k = button.centerx, button.centery, r * 0.42
+            ink = (250, 250, 250)
+            if self.is_open() and not busy:           # ✕
+                width = max(2, round(r * 0.22))
+                pygame.draw.line(surface, ink, (cx - k, cy - k), (cx + k, cy + k), width)
+                pygame.draw.line(surface, ink, (cx - k, cy + k), (cx + k, cy - k), width)
+            elif not busy:                            # ▶, nudged right to look centered
+                pygame.draw.polygon(surface, ink, [(cx - k * 0.7, cy - k * 1.1), (cx - k * 0.7, cy + k * 1.1),
+                                                   (cx + k * 1.15, cy)])
+            else:                                     # a turning arc while it starts / closes
+                a = world_time() * 6
+                draw_arc(surface, ink, button.inflate(-r, -r), a, a + 4.2, max(2, round(r * 0.18)))
 
 
 # ---- Flip mirror: a New Focus flipper on the NI 6363 --------------------------
