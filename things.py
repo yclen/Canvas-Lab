@@ -41,7 +41,6 @@ app.ask(prompt, on_submit), app.confirm(...), app.place(obj).
 See "Adding an object type" in docs/ARCHITECTURE.md.
 """
 
-import base64
 import copy
 import csv
 import json
@@ -6971,12 +6970,7 @@ def wavelength_rgb(nm):
     return tuple(int(255 * (c * fade) ** 0.8) for c in (r, g, b))
 
 
-def decode_spectrum(spec):
-    """A driver's packed spectrum (see drivers/ccs200_spectrometer.py) ->
-    (wavelengths, intensities) as numpy arrays, at full resolution."""
-    y = np.frombuffer(base64.b64decode(spec["y"]), dtype="<i2").astype(float) * float(spec["scale"])
-    t = np.linspace(0.0, 1.0, len(y)) if len(y) > 1 else np.zeros(len(y))
-    return np.polyval(spec["axis"], t), y
+from spectrometer_client import decode_spectrum  # noqa: E402 — a driver's packed spectrum -> (nm, y)
 
 
 def format_ms(ms):

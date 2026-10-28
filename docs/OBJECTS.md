@@ -699,7 +699,10 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   at full precision to `experiments/spectra/<date>/spectrum_<NNN>.csv` (on the PC running the
   server): `# key: value` header lines with the settings it was taken with, then wavelength_nm,
   intensity (+ background when one was subtracted); each save adds a row to that folder's
-  `spectra_log.csv`. The `save` action takes `sample`, `notes`, `folder` args (see the driver). Outputs
+  `spectra_log.csv`. The `save` action takes `sample`, `notes`, `folder` args (see the driver).
+  Scripts (and the spectrometer GUI) use `spectrometer_client.py` — `Spectrometer().connect()`,
+  `set(...)` (waits until applied), `acquire()`, `take_background()`, `save(sample=…)` — over
+  their own server connection, alongside the canvas; `decode_spectrum` lives there too. Outputs
   `peak_nm`, `peak`, `total`, `saturated` (raw, before correction, ≥ 0.98). ThorSpectra (or a
   script) must let go of it first.
   **Transfer:** the world sends players all device data whenever it changes, so a scan is packed:
