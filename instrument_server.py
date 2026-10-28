@@ -21,6 +21,8 @@ Protocol: JSON, one object per line, both ways.
     {"op": "remove_device", "name": "arm"}
     {"op": "configure_device", "name": "servo", "options": {"port": "COM11"}}   (restarts it)
     {"op": "action", "device": "zaber", "name": "home"}       (runs a driver action, e.g. home / stop)
+    {"op": "action", "device": "spectrometer", "name": "save", "args": {"sample": "R6G"}}
+                                                      (args: keyword arguments for the action)
     {"op": "retry", "device": "superk"}               (a device in error: try opening it now)
     {"op": "shutdown"}                                -> closes every device and exits
   server -> client
@@ -180,9 +182,9 @@ class DeviceRunner:
             self._pending[param] = value
         self._wake.set()
 
-    def request_action(self, name):
+    def request_action(self, name, args=None):
         with self._lock:
-            self._actions.append(name)
+            self._actions.append((name, dict(args or {})))
         self._wake.set()
 
     def retry_now(self):
@@ -269,7 +271,7 @@ class DeviceRunner:
                     continue
                 self.server.broadcast({"op": "param", "device": self.name, "param": param,
                                        "value": applied})
-            for name in actions:
+            for name, args in actions:
                 if name == NO_CLIENTS:            # the canvas closed / crashed: let the driver react
                     hook = getattr(self.driver, "on_no_clients", None)
                     if hook is not None:
@@ -281,7 +283,7 @@ class DeviceRunner:
                 if name not in getattr(self.driver, "actions", []):
                     continue
                 try:
-                    getattr(self.driver, name)()
+                    getattr(self.driver, name)(**args)
                     self._warn("")                 # an action that worked clears an old warning
                 except Exception as e:
                     self._warn(f"{name}: {type(e).__name__}: {e}")
@@ -419,7 +421,10 @@ class Server:
                 runner = self.devices.get(msg.get("device"))
                 if runner is None:
                     raise ValueError(f"no device {msg.get('device')!r}")
-                runner.request_action(str(msg["name"]))
+                args = msg.get("args") or {}
+                if not isinstance(args, dict) or not all(isinstance(k, str) for k in args):
+                    raise ValueError("an action's args must be an object of name: value")
+                runner.request_action(str(msg["name"]), args)
             elif op == "retry":
                 runner = self.devices.get(msg.get("device"))
                 if runner is None:

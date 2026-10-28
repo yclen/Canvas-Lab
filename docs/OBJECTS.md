@@ -694,8 +694,12 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   It's shown on the object and clamped to 0.01 – 60000 ms. `min_nm` / `max_nm`, `correction` (1/0)
   are **Settings**. All are sent by the object and re-sent after a server restart; changing
   integration or correction clears the background (so a slider dragged across it clears it too) (a dark under other settings doesn't fit). Take background…
-  (block the light: 10 scans averaged) / Clear background; **Save spectrum** writes the last scan
-  at full precision to `saves/data/spectrum <time>.csv` (on the PC running the server). Outputs
+  (block the light: 10 scans averaged) / Clear background. The driver also has `scans` (1 – 1000
+  exposures averaged per spectrum; not set by the object). **Save spectrum** writes the last scan
+  at full precision to `experiments/spectra/<date>/spectrum_<NNN>.csv` (on the PC running the
+  server): `# key: value` header lines with the settings it was taken with, then wavelength_nm,
+  intensity (+ background when one was subtracted); each save adds a row to that folder's
+  `spectra_log.csv`. The `save` action takes `sample`, `notes`, `folder` args (see the driver). Outputs
   `peak_nm`, `peak`, `total`, `saturated` (raw, before correction, ≥ 0.98). ThorSpectra (or a
   script) must let go of it first.
   **Transfer:** the world sends players all device data whenever it changes, so a scan is packed:

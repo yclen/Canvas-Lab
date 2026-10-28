@@ -13,17 +13,18 @@ devices.json options:
            applies the factory curve (the lab driver's correction_mode; its own
            default is "divide", which came out the wrong way round on the canvas).
 
-params:   integration_ms (0.01 ms - 60 s), min_nm / max_nm (the wavelength
+params:   integration_ms (0.01 ms - 60 s), scans (1-1000: exposures averaged
+          into each spectrum — noise drops by sqrt(scans), and each spectrum
+          takes scans integration times), min_nm / max_nm (the wavelength
           window), correction (1 = amplitude correction on, 0 = off).
           Changing the integration time or the correction clears the
           background — a dark taken under other settings doesn't fit.
 readings: spectrum (kind "data": the whole curve, for the canvas object to
           draw — see SPECTRUM below), peak_nm, peak, total, saturated (1/0),
           live (1/0), background (1/0: a dark is being subtracted), points,
-          saved (text: the last file written).
+          saved (text: the last file written, relative to experiments/spectra/).
 actions:  go_live, stop, single (one scan), take_background (block the light
-          first), clear_background, save (the last spectrum, full precision,
-          as a CSV in saves/data/)
+          first), clear_background, save (see SAVING)
 
 Nothing is scanned until go_live (or single): connecting only opens it. While
 live, each poll takes one scan (so a long integration time is also how long
@@ -38,6 +39,16 @@ numbers. About 8 KB a scan at full resolution; the object decides how much of it
 to draw for its size on screen. {"seq", "n", "axis": [poly coeffs, highest
 power first, of t = i/(n-1)], "lo", "hi" (nm at the ends), "scale", "y"}.
 
+SAVING — save(sample="", notes="", folder="") writes the last spectrum at full
+precision to experiments/spectra/<date>/<sample>_<NNN>.csv (NNN counts up per
+sample; sample defaults to "spectrum"; folder, if given, replaces <date>: a name
+under experiments/spectra/, or an absolute path). The file starts with "# key:
+value" lines — the settings the scan was taken with (not the current ones),
+peak, saturated, notes — then the columns wavelength_nm, intensity, and
+background (the dark that was subtracted) when there was one. Read it with
+pandas.read_csv(path, comment="#"). Each save also adds a row to
+spectra_log.csv in the same folder: one line per spectrum, all its settings.
+
 Only one program can hold the spectrometer: close ThorSpectra (or any script
 using it) first.
 """
@@ -46,6 +57,7 @@ import base64
 import csv
 import math
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -56,9 +68,11 @@ from drivers.base import Driver, Param, Reading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LAB_DRIVERS = os.path.normpath(os.path.join(HERE, "..", "..", "hardware drivers"))
-DATA_DIR = os.path.normpath(os.path.join(HERE, "..", "saves", "data"))
+DATA_DIR = os.path.normpath(os.path.join(HERE, "..", "experiments", "spectra"))
 SATURATED = 0.98          # raw (uncorrected) level that counts as a full well
 AXIS_FIT_NM = 0.01        # the axis polynomial must match the real wavelengths this closely
+LOG_FIELDS = ["file", "time", "sample", "notes", "integration_ms", "scans", "min_nm", "max_nm",
+              "correction", "background", "peak_nm", "peak", "total", "saturated", "device"]
 
 
 def _lab_ccs200():
@@ -89,8 +103,22 @@ def pack(values):
     return scale, base64.b64encode(ints.tobytes()).decode("ascii")
 
 
+def clean_name(text):
+    """A sample name fit for a file name: letters, digits, spaces and - _ . +
+    (anything else, with the spaces around it, becomes one _: "R6G / EtOH" -> "R6G_EtOH")."""
+    return re.sub(r"\s*[^A-Za-z0-9 _.+-]+\s*", "_", str(text or "")).strip(" ._")[:60]
+
+
+def next_number(folder, sample):
+    """1 + the highest NNN among folder's <sample>_NNN.csv files."""
+    pattern = re.compile(re.escape(sample) + r"_(\d+)\.csv", re.IGNORECASE)
+    numbers = [int(m.group(1)) for m in map(pattern.fullmatch, os.listdir(folder)) if m]
+    return max(numbers, default=0) + 1
+
+
 class CCS200Spectrometer(Driver):
     params = {"integration_ms": Param(0.01, 60000, unit="ms", default=100.0),
+              "scans": Param(1, 1000, default=1.0),
               "min_nm": Param(195, 1017, unit="nm", default=360.0),       # the CCD's real span: open()
               "max_nm": Param(195, 1017, unit="nm", default=1000.0),
               "correction": Param(0, 1, default=1.0)}
@@ -118,6 +146,7 @@ class CCS200Spectrometer(Driver):
         full = self.spec.full_wavelengths
         low, high = math.floor(float(full[0])), math.ceil(float(full[-1]))
         self.params = {"integration_ms": Param(0.01, 60000, unit="ms", default=100.0),
+                       "scans": Param(1, 1000, default=1.0),
                        "min_nm": Param(low, high, unit="nm", default=360.0),
                        "max_nm": Param(low, high, unit="nm", default=1000.0),
                        "correction": Param(0, 1, default=1.0)}
@@ -126,7 +155,7 @@ class CCS200Spectrometer(Driver):
                            min_nm=lo_nm, max_nm=hi_nm,
                            correction=1.0 if self.spec.amplitude_correction else 0.0)
         self.live, self._single, self._seq = False, False, 0
-        self._last = None                    # (wavelengths, intensities) of the last scan
+        self._last = None                    # the last scan, as _scan() keeps it (for save)
         self._saved = ""
         self._window_changed()
         self._readings = self._status_readings()
@@ -147,6 +176,9 @@ class CCS200Spectrometer(Driver):
         if ms != self.values.get("integration_ms"):
             self.spec.set_integration_time(ms / 1e3)
             self._clear_dark("integration time changed")
+
+    def set_scans(self, n):
+        pass                                  # _scan() reads it; a dark fits any number of scans
 
     def set_min_nm(self, nm):
         if nm >= self.values["max_nm"] - 1:
@@ -170,6 +202,8 @@ class CCS200Spectrometer(Driver):
     def apply(self, name, value):
         if name == "correction":
             value = 1.0 if float(value) >= 0.5 else 0.0
+        elif name == "scans":
+            value = float(round(float(value)))
         applied = super().apply(name, value)
         if name == "integration_ms":           # the device quantises it: report what it uses
             self.values[name] = round(self.spec.get_integration_time() * 1e3, 4)
@@ -201,22 +235,36 @@ class CCS200Spectrometer(Driver):
         self.spec.clear_background()
         self._readings = self._status_readings(self._readings)
 
-    def save(self):
+    def save(self, sample="", notes="", folder=""):
         if self._last is None:
             raise RuntimeError("nothing to save yet — take a scan (Live or Single) first")
-        os.makedirs(DATA_DIR, exist_ok=True)
-        path = os.path.join(DATA_DIR, f"spectrum {datetime.now():%Y-%m-%d %H-%M-%S}.csv")
-        wl, y = self._last
-        with open(path, "w", newline="", encoding="utf-8") as f:
+        scan = self._last
+        sample = clean_name(sample) or "spectrum"
+        folder = str(folder or "").strip() or f"{scan['time']:%Y-%m-%d}"
+        folder = os.path.normpath(os.path.join(DATA_DIR, folder))     # an absolute folder wins
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{sample}_{next_number(folder, sample):03d}.csv")
+        meta = {"sample": sample, "notes": " ".join(str(notes or "").split()),   # one line: it's a header
+                "time": f"{scan['time']:%Y-%m-%d %H:%M:%S}", **scan["meta"],
+                "device": self.spec.idn or "CCS200"}
+        dark = scan["background"]
+        columns = [scan["wavelengths"], scan["intensity"]] + ([dark] if dark is not None else [])
+        with open(path, "x", newline="", encoding="utf-8") as f:    # "x": never write over a spectrum
+            for key, value in meta.items():
+                f.write(f"# {key}: {value}\n")
             writer = csv.writer(f)
-            writer.writerow([f"# {self.spec.idn or 'CCS200'}"])
-            writer.writerow([f"# integration {self.values['integration_ms']:g} ms, amplitude correction "
-                             f"{'on (' + self.spec.correction_mode + ')' if self.spec.amplitude_correction else 'off'}"
-                             f", background "
-                             f"{'subtracted' if self.spec.background is not None else 'none'}"])
-            writer.writerow(["wavelength_nm", "intensity"])
-            writer.writerows(zip((repr(float(w)) for w in wl), (repr(float(v)) for v in y)))
-        self._saved = os.path.basename(path)
+            writer.writerow(["wavelength_nm", "intensity"] + (["background"] if dark is not None else []))
+            writer.writerows(zip(*([repr(float(v)) for v in col] for col in columns)))
+        log = os.path.join(folder, "spectra_log.csv")
+        new_log = not os.path.exists(log)
+        with open(log, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, LOG_FIELDS)
+            if new_log:
+                writer.writeheader()
+            writer.writerow(dict(meta, file=os.path.basename(path)))
+        inside = os.path.splitdrive(path)[0].lower() == os.path.splitdrive(DATA_DIR)[0].lower() and \
+            os.path.commonpath([path, DATA_DIR]) == DATA_DIR
+        self._saved = os.path.relpath(path, DATA_DIR).replace(os.sep, "/") if inside else path
         print(f"  [ccs200] saved {path}", flush=True)
         self._readings = self._status_readings(self._readings)
 
@@ -231,24 +279,34 @@ class CCS200Spectrometer(Driver):
         return self._readings
 
     def _scan(self):
-        y = np.asarray(self.spec.get_spectrum(), dtype=float)
+        scans = int(self.values.get("scans", 1))
+        y = np.asarray(self.spec.get_spectrum(scans=scans), dtype=float)
         if len(y) != len(self._wl):          # the window moved under us (shouldn't): catch up
             self._window_changed()
+        dark = self.spec.background
         raw = y
-        if self.spec.background is not None:
-            raw = raw + self.spec.background
+        if dark is not None:
+            raw = raw + dark
         if self._mult is not None:
             raw = raw / self._mult
         i = int(np.argmax(y)) if len(y) else 0
+        saturated = bool(len(raw)) and float(np.max(raw)) >= SATURATED
         self._seq += 1
         scale, packed = pack(y)
         spectrum = {"seq": self._seq, "n": len(y), "axis": self._axis,
                     "lo": float(self._wl[0]), "hi": float(self._wl[-1]), "scale": scale, "y": packed}
-        self._last = (self._wl, y)
+        peak_nm, peak, total = round(float(self._wl[i]), 2), float(y[i]), float(np.sum(y))
+        self._last = {"wavelengths": self._wl, "intensity": y, "background": dark, "time": datetime.now(),
+                      "meta": {"integration_ms": self.values["integration_ms"], "scans": scans,   # as taken
+                               "min_nm": self.values["min_nm"], "max_nm": self.values["max_nm"],
+                               "correction": (f"on ({self.spec.correction_mode})"
+                                              if self.spec.amplitude_correction else "off"),
+                               "background": "subtracted" if dark is not None else "none",
+                               "peak_nm": peak_nm, "peak": peak, "total": total,
+                               "saturated": int(saturated)}}
         self._readings = self._status_readings(
-            {"spectrum": spectrum, "peak_nm": round(float(self._wl[i]), 2), "peak": float(y[i]),
-             "total": float(np.sum(y)),
-             "saturated": 1.0 if len(raw) and float(np.max(raw)) >= SATURATED else 0.0})
+            {"spectrum": spectrum, "peak_nm": peak_nm, "peak": peak, "total": total,
+             "saturated": 1.0 if saturated else 0.0})
 
     def _status_readings(self, readings=None):
         out = dict(readings or {})
@@ -330,7 +388,7 @@ class SimCCS:
         return np.minimum(raw, 1.0)
 
     def get_spectrum(self, scans=1, subtract_background=True):
-        data = self._raw()
+        data = sum(self._raw() for _ in range(scans)) / scans
         data = data[self._lo:self._hi + 1]
         if self.amplitude_correction:
             data = data * self.amplitude_multipliers

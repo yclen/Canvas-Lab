@@ -738,7 +738,8 @@ Real hardware runs outside the canvas. Each device type's canvas object is descr
   that device's worker thread, leaving it stuck at "starting".
 
 - **Driver actions** (general): a driver's `actions = ["home", …]` become buttons on its Device
-  (`{"op": "action"}`). Errors from `set_<param>` / actions show as the device's message without
+  (`{"op": "action"}`; an optional `"args": {…}` is passed to the method as keyword arguments,
+  e.g. the spectrometer's `save(sample=…, notes=…)`). Errors from `set_<param>` / actions show as the device's message without
   restarting it. A Device's outputs list readings first, so a Readout links to e.g. `position`.
 - pyserial is required (`pip install pyserial`); the unrelated `serial` package (a JSON/YAML
   library, same import name) was removed from this PC's miniconda for that reason.
