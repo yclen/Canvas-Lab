@@ -9,8 +9,8 @@ same device, and a setting changed in one shows in the other.
 
 The window: the spectrum on the instrument's screen (left) and a panel of
 controls (right), styled after the canvas's Spectrometer object and inspector,
-in two tabs. The screen's header says what's shown: LIVE, AVERAGING 3 / 5,
-COLLECTED, STOPPED, or a FILE.
+in three tabs. The screen's header says what's shown: LIVE, AVERAGING 3 / 5,
+COLLECTED, STOPPED, a FILE, or COMPARE.
 
 INSTRUMENT
   GO LIVE / LIVE   a preview, one exposure at a time (Space).
@@ -40,6 +40,14 @@ DATA
   Analysis         the integral (area under the curve, a.u. x nm) over the whole
                    spectrum or between Integrate from – to, and the peak, both
                    of the binned curve.
+COMPARE (the screen shows the spectra listed here, while this tab is open)
+  Spectra          Add files… (several at once): each its own color. Click a
+                   swatch to hide / show it, × to take it off the list; the
+                   number beside it is its integral.
+  Smoothing        the same Bin as the Data tab, for all of them.
+  Difference       A and B (the buttons on each row) and A - B: the difference
+                   of their integrals, over Integrate from – to (the Data tab's
+                   range too), each of its own binned curve.
 Everything the device says (a refused setting, an error) shows in the bar at
 the bottom.
 """
@@ -57,11 +65,13 @@ import pygame
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import plotting  # noqa: E402
+from gui_kit import (ACCENT, AXIS_TEXT, BUTTONS, DOUBLE_CLICK_S, DRAG_PX, GO, HOVER, LABEL, PAD,  # noqa: E402
+                     PANEL_BG, PANEL_BORDER, PANEL_W, PENDING, ROW_H, STATUS_COLORS, STATUS_TEXT, TITLE, VALUE,
+                     WARN, ZOOM_STEP, BaseApp, clip_text, font, shade)
 from spectrometer_client import (DEVICE, Spectrometer, SpectrometerError, bin_spectrum, close_to,  # noqa: E402
                                  integrate, load_spectrum, spectra_dir)
 
-# ---- Look: the canvas's Spectrometer object (things.py) and inspector (canvas.py) -------
-BG = (25, 25, 30)
+# ---- Look: the canvas's Spectrometer object (things.py); the rest is gui_kit's -----------
 SPEC_BODY = (36, 38, 46)
 SPEC_SCREEN = (7, 9, 13)
 SPEC_GRID = (28, 34, 46)
@@ -69,44 +79,16 @@ SPEC_CURVE = (150, 230, 255)
 SPEC_LIVE = (235, 70, 60)
 SPEC_FIBER = (240, 150, 40)
 SPEC_BRASS = (196, 162, 92)
-PANEL_BG = (34, 34, 42)
-PANEL_BORDER = (70, 70, 84)
-TITLE = (235, 235, 240)
-LABEL = (150, 150, 165)
-VALUE = (228, 228, 234)
-SECTION = (128, 128, 146)
-DIVIDER = (54, 54, 66)
-HOVER = (58, 58, 72)
-ACCENT = (120, 175, 255)
-WARN = (240, 150, 90)
-PENDING = (240, 190, 60)            # a value sent, not yet applied (the canvas's pending ring)
-GO = (60, 130, 70)
-AXIS_TEXT = (100, 106, 120)
-BUTTONS = {"plain": ((70, 70, 88), TITLE), "go": (GO, (240, 240, 240)),
-           "stop": ((170, 48, 48), (250, 240, 240)), "off": ((55, 55, 64), (120, 120, 130))}
-STATUS_COLORS = {"ok": (90, 200, 110), "starting": (240, 190, 60), "error": (235, 80, 70),
-                 "missing": (235, 80, 70), "offline": (110, 110, 120)}
-STATUS_TEXT = {"ok": "ready", "starting": "starting…", "error": "error", "missing": "not on the server",
-               "offline": "connecting to the instrument server…"}
-FONT = "bahnschrift"
 ICON = os.path.join(HERE, "assets", "spectrometer.png")
 
-WINDOW = (1280, 760)
-MIN_WINDOW = (860, 720)             # the panel's rows all fit
-PANEL_W = 320
-STATUS_H = 30
-PAD = 16
-ROW_H = 31
-FPS = 60
 PENDING_SECONDS = 2.0               # longest a clicked button shows where it was asked to go
-NOTE_SECONDS = 6.0                  # how long a note of ours stays in the status bar
 RATE_WINDOW_S = 5.0                 # scans/s is counted over this long
 MIN_ZOOM_NM = 0.5                   # the narrowest zoom
-ZOOM_STEP = 0.8                     # one wheel notch: this much of the range shown
-DRAG_PX = 6                         # a drag shorter than this is a click
-DOUBLE_CLICK_S = 0.4
 BINS = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64]    # the Bin slider's stops (pixels)
-TABS = [("instrument", "Instrument"), ("data", "Data")]
+TABS = [("instrument", "Instrument"), ("data", "Data"), ("compare", "Compare")]
+COMPARE_COLORS = [(255, 170, 80), (120, 200, 255), (240, 110, 160), (140, 220, 120), (200, 150, 255),
+                  (250, 220, 90), (90, 220, 210), (255, 130, 100), (170, 180, 255), (220, 220, 220)]
+MAX_COMPARE = len(COMPARE_COLORS)   # each one its own color
 
 FIELDS = [  # (setting, label) — the device's, shown and edited on the Instrument tab
     ("integration_ms", "Integration time"),
@@ -118,29 +100,9 @@ LABELS = dict(FIELDS + [("y_min", "Y from"), ("y_max", "Y to"), ("sample", "Name
                         ("int_lo", "Integrate from"), ("int_hi", "Integrate to")])
 EDIT_ORDERS = [[k for k, _ in FIELDS] + ["y_min", "y_max"],          # Tab goes round one of these
                ["sample", "notes", "int_lo", "int_hi"]]
+COMPARE_EDIT_ORDERS = [["int_lo", "int_hi"]]                         # … on the Compare tab
 TEXT_FIELDS = ("sample", "notes")    # typed as text; the rest are numbers
 VIEW_FIELDS = ("y_min", "y_max", "int_lo", "int_hi")    # the window's own, not the device's
-
-_fonts = {}
-
-
-def font(size, bold=False):
-    key = (size, bold)
-    if key not in _fonts:
-        _fonts[key] = pygame.font.SysFont(FONT, size, bold=bold)
-    return _fonts[key]
-
-
-def shade(color, factor):
-    return tuple(max(0, min(255, int(c * factor))) for c in color)
-
-
-def clip_text(text, f, max_width):
-    if f.size(text)[0] <= max_width:
-        return text
-    while text and f.size(text + "…")[0] > max_width:
-        text = text[:-1]
-    return text + "…"
 
 
 def format_ms(ms):
@@ -185,37 +147,26 @@ def parse_value(key, text):
     return value
 
 
-class App:
-    def __init__(self, device=DEVICE, size=WINDOW, spec=None):
-        if os.name == "nt":                             # its own taskbar button and icon, not python's
-            try:
-                import ctypes
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Yaakov.SpectrometerApp")
-            except (AttributeError, OSError):
-                pass
-        pygame.init()
-        pygame.key.set_repeat(400, 35)
-        try:
-            pygame.display.set_icon(pygame.image.load(ICON))
-        except (pygame.error, FileNotFoundError):
-            pass
-        self.screen = pygame.display.set_mode(size, pygame.RESIZABLE)
-        pygame.display.set_caption(f"Spectrometer — {device}")
-        self.clock = pygame.time.Clock()
+class App(BaseApp):
+    TITLE = "Spectrometer"
+    APP_ID = "Yaakov.SpectrometerApp"
+    ICON = ICON
+    MIN_WINDOW = (860, 720)             # the panel's rows all fit
+    TEXT_FIELDS = TEXT_FIELDS
+    LABELS = LABELS
+
+    @property
+    def EDIT_ORDERS(self):
+        return COMPARE_EDIT_ORDERS if self.tab == "compare" else EDIT_ORDERS
+
+    def __init__(self, device=DEVICE, size=None, spec=None):
+        super().__init__(f"Spectrometer — {device}", size)
         self.spec = (spec or Spectrometer(device)).start()
-        self.running = True
-        self.mouse = (-1, -1)
-        self.hot = []                   # [(rect, callback)] drawn this frame: what a click can hit
         self.tab = "instrument"
-        self.editing = None             # the field being typed into, and its text
-        self.text = ""
-        self.fresh = False              # the text is as it was (shown selected): typing replaces it
-        self.sent = {}                  # setting -> (value sent, when, the device's message then):
-                                        # amber until the device has it (or refuses it)
+        # self.sent: setting -> (value sent, when, the device's message then):
+        # amber until the device has it (or refuses it)
         self.pending = None             # ("live" | "acquiring", wanted, when) after a click, until the
                                         # device confirms
-        self.modal = None               # (title, text, ok label, on ok) — a question over everything
-        self.note = None                # (text, color, when): ours, shown in the status bar
         self.rates = []                 # [(when, scan seq)] for scans/s
         self.autoscale = True           # y fits each scan; off: y_min .. y_max (as the canvas object)
         self.y_min, self.y_max = 0.0, 1.0
@@ -223,8 +174,6 @@ class App:
         self.sample, self.notes = "", ""
         self.bin = 1                    # pixels per point on screen (BINS)
         self.int_lo = self.int_hi = None    # the integral's range in nm (None: that end of the spectrum)
-        self.dragging = None            # the slider being dragged ("bin")
-        self.bin_track = None           # its track on screen
         self.curve = plotting.CurveImage()
         self.strip = (None, None)       # (key, surface): the rainbow under the plot
         self.colors = (None, None)      # (key, array): the fill color of each plot column
@@ -236,6 +185,8 @@ class App:
         self.box_from = None            # where a drag-to-zoom started (screen px)
         self.pan_from = None            # (x, x range) where a right-drag pan started
         self.last_down = (0.0, (0, 0))  # (when, where) of the last click on the plot: double-clicks
+        self.compare = []               # the Compare tab's spectra: Entry, in the order added
+        self.cmp_a = self.cmp_b = None  # the two in A - B (Entry, or None)
 
     # --- The device ---------------------------------------------------------------------
     def status(self):
@@ -279,9 +230,6 @@ class App:
             self.say(str(e), WARN)
             return False
 
-    def say(self, text, color=VALUE):
-        self.note = (text, color, time.monotonic())
-
     def toggle_live(self):
         if self.status() != "ok":
             return
@@ -309,10 +257,10 @@ class App:
         self.sent[key] = (value, time.monotonic(), (self.d or {}).get("message", ""))
 
     def take_background(self):
-        self.modal = ("Take a background?",
-                      "Block the light into the spectrometer first — 10 scans are averaged and "
-                      "subtracted from every scan after.",
-                      "Take it", lambda: self.act("take_background"))
+        self.ask("Take a background?",
+                 "Block the light into the spectrometer first — 10 scans are averaged and "
+                 "subtracted from every scan after.",
+                 "Take it", lambda: self.act("take_background"))
 
     def update(self):
         self.d = self.spec.client.device(self.spec.device)
@@ -366,9 +314,22 @@ class App:
         nm, y = self.binned[1]
         return key, nm, y
 
+    def comparing(self):
+        """The screen shows the Compare tab's spectra (while that tab is open and has some)."""
+        return self.tab == "compare" and bool(self.compare)
+
+    def plotted(self):
+        """[(nm, y)] of every curve on the plot now, binned."""
+        if self.comparing():
+            return [e.data(self.bin) for e in self.compare if e.shown]
+        data = self.display_data()
+        return [data[1:]] if data is not None else []
+
     def bin_nm(self):
         """The width of one bin in nm (the shown spectrum's mean pixel spacing x the bin)."""
         _, s = self.shown()
+        if self.comparing():
+            s = self.compare[0].spec
         if s is None or len(s.nm) < 2:
             return None
         return (s.nm[-1] - s.nm[0]) / (len(s.nm) - 1) * self.bin
@@ -455,19 +416,99 @@ class App:
         except (OSError, AttributeError) as e:
             self.say(f"couldn't open the folder: {e}", WARN)
 
-    def set_bin_from_x(self, x):
-        track = self.bin_track
-        if track is None:
+    # --- Compare: several saved spectra, overlaid ------------------------------------------
+    def choose_compare_files(self):
+        """Add files… : the open dialog, several at once."""
+        try:
+            import tkinter
+            from tkinter import filedialog
+            root = tkinter.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            paths = filedialog.askopenfilenames(parent=root, title="Add spectra to compare",
+                                                initialdir=self.data_folder(make=False),
+                                                filetypes=[("Spectra", "*.csv"), ("All files", "*.*")])
+            root.destroy()
+        except Exception as e:                          # no Tk: say so rather than crash
+            self.say(f"no file dialog: {e}", WARN)
             return
-        t = min(1.0, max(0.0, (x - track.x) / max(1, track.width)))
+        self.add_compare(paths)
+
+    def add_compare(self, paths):
+        added, problems = 0, []
+        have = {os.path.normcase(os.path.abspath(e.path)) for e in self.compare}
+        for path in paths:
+            name = os.path.basename(path)
+            if name == "spectra_log.csv":
+                problems.append("the folder's log isn't a spectrum")
+                continue
+            if os.path.normcase(os.path.abspath(path)) in have:
+                problems.append(f"{name} is already on the list")
+                continue
+            if len(self.compare) >= MAX_COMPARE:
+                problems.append(f"{MAX_COMPARE} at most")
+                break
+            try:
+                spec = load_spectrum(path)
+            except (OSError, ValueError, SpectrometerError) as e:
+                problems.append(f"couldn't load {name}: {e}")
+                continue
+            if len(spec.y) < 2:
+                problems.append(f"{name} has no spectrum in it")
+                continue
+            used = {e.color for e in self.compare}
+            color = next(c for c in COMPARE_COLORS if c not in used)
+            entry = Entry(spec, path, color)
+            self.compare.append(entry)
+            have.add(os.path.normcase(os.path.abspath(path)))
+            added += 1
+            if self.cmp_a is None:
+                self.cmp_a = entry
+            elif self.cmp_b is None:
+                self.cmp_b = entry
+        if problems:
+            self.say(("added %d  ·  " % added if added else "") + problems[0], WARN)
+        elif added:
+            self.say(f"added {added} spectr{'um' if added == 1 else 'a'}")
+
+    def remove_compare(self, entry):
+        self.compare.remove(entry)
+        if self.cmp_a is entry:
+            self.cmp_a = None
+        if self.cmp_b is entry:
+            self.cmp_b = None
+
+    def clear_compare(self):
+        self.compare, self.cmp_a, self.cmp_b = [], None, None
+
+    def set_compare(self, which, entry):
+        """Make entry A (or B); if it was the other one, they swap."""
+        if which == "a":
+            if self.cmp_b is entry:
+                self.cmp_b = self.cmp_a
+            self.cmp_a = entry
+        else:
+            if self.cmp_a is entry:
+                self.cmp_a = self.cmp_b
+            self.cmp_b = entry
+
+    def integral_of(self, entry):
+        """entry's integral, of its binned curve over the integration range (a.u. x nm)."""
+        nm, y = entry.data(self.bin)
+        lo, hi = self.int_lo, self.int_hi
+        if lo is not None and hi is not None:
+            lo, hi = min(lo, hi), max(lo, hi)
+        return integrate(nm, y, lo, hi)
+
+    def set_bin(self, t):
         self.bin = BINS[round(t * (len(BINS) - 1))]
 
     # --- The x axis: the whole spectrum, or zoomed into part of it --------------------------
     def full_x_range(self):
-        """The shown spectrum's whole range in nm (before a scan: the device's window)."""
-        data = self.display_data()
-        if data is not None:
-            lo, hi = float(data[1][0]), float(data[1][-1])
+        """All of what's plotted, in nm (before a scan: the device's window)."""
+        curves = self.plotted() or ([e.data(self.bin) for e in self.compare] if self.comparing() else [])
+        if curves:
+            lo, hi = min(float(nm[0]) for nm, _ in curves), max(float(nm[-1]) for nm, _ in curves)
         else:
             lo, hi = self.setting("min_nm") or 360.0, self.setting("max_nm") or 1000.0
         return (lo, hi) if hi > lo else (lo, lo + 1.0)
@@ -515,13 +556,20 @@ class App:
     def auto_y_range(self):
         """Fitted to what's shown (the zoomed part, when zoomed): from 0 (or below,
         for negative dark pixels) to a little over its top; None before the first scan."""
-        data = self.display_data()
-        if data is None:
+        curves = self.plotted()
+        if not curves:
             return None
-        _, nm, y = data
         lo, hi = self.x_range()
-        inside = (nm >= lo) & (nm <= hi)
-        y = y[inside] if np.count_nonzero(inside) >= 2 else np.interp([lo, hi], nm, y)
+        parts = []
+        for nm, y in curves:
+            inside = (nm >= lo) & (nm <= hi)
+            if np.count_nonzero(inside) >= 2:
+                parts.append(y[inside])
+            elif nm[-1] >= lo and nm[0] <= hi:          # zoomed between two points
+                parts.append(np.interp([max(lo, nm[0]), min(hi, nm[-1])], nm, y))
+        if not parts:
+            return None
+        y = np.concatenate(parts)
         low = min(0.0, float(np.min(y)))
         return low, max(float(np.max(y)) * 1.08, low + 1e-9)
 
@@ -538,7 +586,7 @@ class App:
             self.y_min, self.y_max = (float(f"{v:.4g}") for v in self.y_range())
         self.autoscale = on
 
-    # --- Editing a field ----------------------------------------------------------------
+    # --- Editing a field (gui_kit types it; these say what the fields are) -----------------
     def field_value(self, key):
         """What a field shows: ours (name, notes, an integration limit, a y limit
         — while auto-scaling, the fitted one), or the device's setting."""
@@ -548,28 +596,23 @@ class App:
             return getattr(self, key)
         return self.setting(key)
 
-    def start_edit(self, key):
-        self.commit_edit()
-        if self.status() != "ok" and key not in TEXT_FIELDS and key not in VIEW_FIELDS:
-            return
-        self.editing, self.fresh = key, True
-        value = self.field_value(key)
-        if key in TEXT_FIELDS:
-            self.text = value
-        elif value is None:
-            self.text = ""
-        else:
-            self.text = f"{value:.4g}" if key in ("y_min", "y_max") else f"{value:g}"
+    def can_edit(self, key):
+        return self.status() == "ok" or key in TEXT_FIELDS or key in VIEW_FIELDS
 
-    def commit_edit(self, advance=False):
-        key, self.editing = self.editing, None
-        if key is None:
-            return
-        try:
-            value = parse_value(key, self.text)
-        except ValueError:
-            self.say(f"{LABELS[key]}: {self.text!r} isn't a number", WARN)
-            return
+    def edit_text(self, key, value):
+        if key in TEXT_FIELDS:
+            return value
+        if value is None:
+            return ""
+        return f"{value:.4g}" if key in ("y_min", "y_max") else f"{value:g}"
+
+    def format_value(self, key, value):
+        return format_value(key, value)
+
+    def parse_value(self, key, text):
+        return parse_value(key, text)
+
+    def apply_value(self, key, value):
         if key in ("y_min", "y_max"):
             self.set_autoscale(False)                   # a typed range means: hold this
             setattr(self, key, value)
@@ -577,59 +620,36 @@ class App:
             setattr(self, key, value)
         elif self.setting(key) is None or not close_to(self.setting(key), value):
             self.send_setting(key, value)
-        if advance:
-            order = next(o for o in EDIT_ORDERS if key in o)
-            self.start_edit(order[(order.index(key) + 1) % len(order)])
 
-    # --- Events -------------------------------------------------------------------------
-    def handle(self, event):
-        if event.type == pygame.QUIT:
-            self.running = False
-        elif event.type == pygame.MOUSEMOTION:
-            self.mouse = event.pos
-            if self.dragging == "bin":
-                self.set_bin_from_x(event.pos[0])
+    # --- Events (gui_kit takes clicks on widgets and typing; these are the plot's) ----------
+    def on_event(self, event):
+        if event.type == pygame.MOUSEMOTION:
             if self.pan_from is not None and self.plot_map is not None:
                 (x0, (lo, hi)), plot = self.pan_from, self.plot_map[0]
                 shift = (x0 - event.pos[0]) / max(1, plot.width - 1) * (hi - lo)
                 self.set_x_zoom(lo + shift, hi + shift)
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-            self.dragging = None
             if self.box_from is not None:
                 self.finish_box(event.pos)
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 3:
             self.pan_from = None
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            self.mouse = event.pos
-            for rect, callback in reversed(self.hot):
-                if rect.collidepoint(event.pos):
-                    callback()
-                    return
-            if self.modal is None:
-                self.commit_edit()                      # a click anywhere else: keep what was typed
-                if self.on_plot(event.pos):
-                    when, where = self.last_down
-                    now = time.monotonic()
-                    if now - when < DOUBLE_CLICK_S and math.dist(where, event.pos) < DRAG_PX:
-                        self.full_view()
-                        self.last_down = (0.0, (0, 0))
-                    else:
-                        self.box_from, self.last_down = event.pos, (now, event.pos)
+            if self.on_plot(event.pos):
+                when, where = self.last_down
+                now = time.monotonic()
+                if now - when < DOUBLE_CLICK_S and math.dist(where, event.pos) < DRAG_PX:
+                    self.full_view()
+                    self.last_down = (0.0, (0, 0))
+                else:
+                    self.box_from, self.last_down = event.pos, (now, event.pos)
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
-            if self.modal is None and self.on_plot(event.pos) and self.x_zoom is not None:
+            if self.on_plot(event.pos) and self.x_zoom is not None:
                 self.pan_from = (event.pos[0], self.x_range())
-        elif event.type == pygame.WINDOWLEAVE:
-            self.mouse = (-1, -1)                       # no cursor readout left behind
         elif event.type == pygame.MOUSEWHEEL:
-            if self.modal is None and self.on_plot(self.mouse) and event.y:
+            if self.on_plot(self.mouse) and event.y:
                 lo, hi = self.x_range()
                 at, k = self.nm_at(self.mouse[0]), ZOOM_STEP ** event.y
                 self.set_x_zoom(at - (at - lo) * k, at + (hi - at) * k)
-        elif event.type == pygame.TEXTINPUT and self.editing:
-            self.text = event.text if self.fresh else self.text + event.text
-            self.fresh = False
-        elif event.type == pygame.KEYDOWN:
-            self.on_key(event)
 
     def on_plot(self, pos):
         return self.plot_map is not None and self.plot_map[0].collidepoint(pos)
@@ -652,30 +672,10 @@ class App:
             self.y_min, self.y_max = (float(f"{v:.4g}") for v in (to_v(y1), to_v(y0)))
 
     def on_key(self, event):
-        ctrl = event.mod & pygame.KMOD_CTRL
-        if self.modal is not None:
-            if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                on_ok, self.modal = self.modal[3], None
-                on_ok()
-            elif event.key == pygame.K_ESCAPE:
-                self.modal = None
-            return
-        if ctrl and event.key == pygame.K_s:
-            self.commit_edit()
-            self.save()
-            return
-        if self.editing:
-            if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+        if event.mod & pygame.KMOD_CTRL:
+            if event.key == pygame.K_s:
                 self.commit_edit()
-            elif event.key == pygame.K_TAB:
-                self.commit_edit(advance=True)
-            elif event.key == pygame.K_ESCAPE:
-                self.editing = None
-            elif event.key == pygame.K_BACKSPACE:
-                self.text = "" if self.fresh else self.text[:-1]
-                self.fresh = False
-            elif event.key in (pygame.K_END, pygame.K_RIGHT, pygame.K_LEFT, pygame.K_HOME):
-                self.fresh = False                      # keep the text, add to it
+                self.save()
             return
         if event.key == pygame.K_SPACE:
             self.toggle_live()
@@ -683,45 +683,19 @@ class App:
             self.set_autoscale(not self.autoscale)
 
     # --- Drawing ------------------------------------------------------------------------
-    def frame(self):
-        for event in pygame.event.get():
-            self.handle(event)
-        self.update()
-        surface = self.screen
-        w, h = surface.get_size()
-        if w < MIN_WINDOW[0] or h < MIN_WINDOW[1]:
-            self.screen = surface = pygame.display.set_mode((max(w, MIN_WINDOW[0]), max(h, MIN_WINDOW[1])),
-                                                            pygame.RESIZABLE)
-            w, h = surface.get_size()
-        self.hot = []
-        surface.fill(BG)
-        self.draw_instrument(surface, pygame.Rect(0, 0, w - PANEL_W, h - STATUS_H))
-        self.draw_panel(surface, pygame.Rect(w - PANEL_W, 0, PANEL_W, h - STATUS_H))
-        self.draw_status_bar(surface, pygame.Rect(0, h - STATUS_H, w, STATUS_H))
-        if self.modal is not None:
-            self.hot = []                               # only the question can be clicked
-            self.draw_modal(surface)
-        pygame.display.flip()
-        self.clock.tick(FPS)
+    def draw(self, surface, area):
+        self.draw_instrument(surface, pygame.Rect(area.x, area.y, area.width - PANEL_W, area.height))
+        self.draw_panel(surface, pygame.Rect(area.right - PANEL_W, area.y, PANEL_W, area.height))
 
-    def run(self):
-        try:
-            while self.running:
-                self.frame()
-        finally:
-            self.spec.close()
-            pygame.quit()
+    def close(self):
+        self.spec.close()
 
-    def button(self, surface, rect, label, callback, style="plain", enabled=True, size=17):
-        fill, text = BUTTONS[style if enabled else "off"]
-        if enabled and rect.collidepoint(self.mouse):
-            fill = tuple(min(255, c + 14) for c in fill)
-        pygame.draw.rect(surface, fill, rect, border_radius=6)
-        f = font(size)
-        ts = f.render(clip_text(label, f, rect.width - 12), True, text)
-        surface.blit(ts, ts.get_rect(center=rect.center))
-        if enabled:
-            self.hot.append((rect, callback))
+    def status_line(self):
+        text, color = (self.d["message"], WARN) if self.d and self.d.get("message") else ("", LABEL)
+        saved = self.values().get("saved")
+        if saved and os.path.isabs(saved):             # somewhere else: just its name
+            saved = os.path.basename(saved)
+        return text, color, f"saved  {saved}" if saved else ""
 
     # The instrument: fiber, body, header, screen.
     def draw_instrument(self, surface, area):
@@ -749,7 +723,7 @@ class App:
         name = font(15).render(self.spec.device, True, AXIS_TEXT)
         name_rect = name.get_rect(midright=(led[0] - 20, led[1]))
         chip_right = led[0] - 20
-        if status == "ok" or self.view is not None:     # the chip first; the device's name if there's room
+        if status == "ok" or self.view is not None or self.comparing():    # the chip first; the name if there's room
             chip_right = self.draw_mode_chip(surface, title.right + 18, led[1], led[0] - 20)
         if name_rect.x > chip_right + 12:
             surface.blit(name, name_rect)
@@ -766,6 +740,10 @@ class App:
 
     def mode(self):
         """(text, color, progress 0-1 or None) for the screen's header: what's shown, and why."""
+        if self.comparing():
+            shown = sum(e.shown for e in self.compare)
+            hidden = len(self.compare) - shown
+            return f"COMPARE  {shown}" + (f"  ·  {hidden} hidden" if hidden else ""), ACCENT, None
         if self.view is not None:
             return f"FILE  {self.view.readings.get('file', '')}", ACCENT, None
         done, n = self.progress()
@@ -798,7 +776,7 @@ class App:
 
     def draw_screen(self, surface, screen, status, led_color):
         self.plot_map = None
-        if status != "ok" and self.view is None:
+        if status != "ok" and self.view is None and not self.comparing():
             text = STATUS_TEXT.get(status, status)
             if status == "error" and self.d:
                 text = self.d.get("message") or text
@@ -842,6 +820,9 @@ class App:
         if notes:                                       # under the axis: a scan may run off the top
             ts = f.render("   ·   ".join(notes), True, AXIS_TEXT)
             surface.blit(ts, ts.get_rect(topleft=(plot.x, strip.bottom + 24)))
+        if self.comparing():
+            self.draw_compare(surface, plot, lo, hi, ymin, ymax, to_x, to_y)
+            return
 
         if data is None:
             ts = font(20).render("press GO LIVE or ACQUIRE", True, (80, 88, 104))
@@ -887,19 +868,9 @@ class App:
 
         if self.modal is not None:
             return
-        mx, my = self.mouse
-        if self.box_from is not None:                   # dragging out a zoom: the box (or the band)
-            x0, x1 = sorted(min(max(v, plot.x), plot.right - 1) for v in (self.box_from[0], mx))
-            y0, y1 = sorted(min(max(v, plot.y), plot.bottom - 1) for v in (self.box_from[1], my))
-            if y1 - y0 < 3 * DRAG_PX:
-                y0, y1 = plot.y, plot.bottom - 1
-            if x1 - x0 >= DRAG_PX:
-                box = pygame.Rect(x0, y0, x1 - x0, y1 - y0)
-                tint = pygame.Surface(box.size, pygame.SRCALPHA)
-                tint.fill((255, 255, 255, 22))
-                surface.blit(tint, box.topleft)
-                pygame.draw.rect(surface, (200, 206, 220), box, width=1)
-        elif plot.collidepoint(mx, my):
+        if self.box_from is not None:
+            self.draw_zoom_box(surface, plot)
+        elif plot.collidepoint(self.mouse):
             self.draw_cursor(surface, plot, nm, y, lo, hi, to_x, to_y)
 
     def draw_cursor(self, surface, plot, nm, y, lo, hi, to_x, to_y):
@@ -921,6 +892,84 @@ class App:
         pygame.draw.rect(surface, (22, 26, 34), box, border_radius=5)
         pygame.draw.rect(surface, (70, 78, 96), box, width=1, border_radius=5)
         surface.blit(ts, ts.get_rect(center=box.center))
+
+    def draw_compare(self, surface, plot, lo, hi, ymin, ymax, to_x, to_y):
+        shown = [e for e in self.compare if e.shown]
+        if not shown:
+            ts = font(20).render("all hidden — click a swatch to show it", True, (80, 88, 104))
+            surface.blit(ts, ts.get_rect(center=plot.center))
+            return
+        if self.int_lo is not None or self.int_hi is not None:      # the integration range, in view
+            nms = [e.data(self.bin)[0] for e in shown]
+            a = self.int_lo if self.int_lo is not None else min(float(nm[0]) for nm in nms)
+            b = self.int_hi if self.int_hi is not None else max(float(nm[-1]) for nm in nms)
+            a, b = min(a, b), max(a, b)
+            if b > lo and a < hi:
+                x0, x1 = (round(to_x(min(max(v, lo), hi))) for v in (a, b))
+                tint = pygame.Surface((max(1, x1 - x0), plot.height), pygame.SRCALPHA)
+                tint.fill((*ACCENT, 26))
+                surface.blit(tint, (x0, plot.y))
+                for v, xe in ((a, x0), (b, x1)):
+                    if lo <= v <= hi:
+                        pygame.draw.line(surface, shade(ACCENT, 0.8), (xe, plot.y), (xe, plot.bottom - 1))
+        for e in shown:                                 # the first added on top
+            nm, y = e.data(self.bin)
+            surface.blit(e.curve.get((e.path, self.bin), plot, plot, nm, y, (lo, hi), (ymin, ymax),
+                                     color=e.color, sorted_x=True), plot.topleft)
+        if self.modal is not None:
+            return
+        if self.box_from is not None:
+            self.draw_zoom_box(surface, plot)
+        elif plot.collidepoint(self.mouse):
+            self.draw_compare_cursor(surface, plot, shown, to_x, to_y)
+
+    def draw_compare_cursor(self, surface, plot, shown, to_x, to_y):
+        """Under the mouse: a line, each curve's point, and a box of their values there."""
+        at = self.nm_at(self.mouse[0])
+        x = round(to_x(at))
+        pygame.draw.line(surface, (90, 98, 116), (x, plot.y), (x, plot.bottom - 1))
+        f = font(15)
+        rows = []
+        for e in shown:
+            nm, y = e.data(self.bin)
+            if not nm[0] <= at <= nm[-1]:
+                continue
+            v = float(np.interp(at, nm, y))
+            py = round(to_y(v))
+            if plot.y <= py < plot.bottom:
+                pygame.draw.circle(surface, SPEC_SCREEN, (x, py), 5)
+                pygame.draw.circle(surface, e.color, (x, py), 4, width=2)
+            rows.append((e, f"{v:,.0f}" if abs(v) >= 1000 else f"{v:.4g}"))
+        name_w = min(170, max([f.size(e.name)[0] for e, _ in rows] + [0]))
+        value_w = max([f.size(t)[0] for _, t in rows] + [0])
+        head = f.render(f"{at:.2f} nm", True, TITLE)
+        box = pygame.Rect(0, 0, max(head.get_width(), 16 + name_w + 14 + value_w) + 16, 26 + 20 * len(rows))
+        box.topleft = (x + 10, plot.y + 8)
+        if box.right > plot.right - 4:                  # near the right edge: on the line's left
+            box.topright = (x - 10, plot.y + 8)
+        pygame.draw.rect(surface, (22, 26, 34), box, border_radius=5)
+        pygame.draw.rect(surface, (70, 78, 96), box, width=1, border_radius=5)
+        surface.blit(head, (box.x + 8, box.y + 5))
+        for i, (e, text) in enumerate(rows):
+            ry = box.y + 26 + 20 * i
+            pygame.draw.rect(surface, e.color, (box.x + 8, ry + 5, 10, 10), border_radius=2)
+            surface.blit(f.render(clip_text(e.name, f, name_w), True, LABEL), (box.x + 24, ry))
+            ts = f.render(text, True, TITLE)
+            surface.blit(ts, ts.get_rect(topright=(box.right - 8, ry)))
+
+    def draw_zoom_box(self, surface, plot):
+        """Dragging out a zoom: the box (or the band, when it's flat)."""
+        mx, my = self.mouse
+        x0, x1 = sorted(min(max(v, plot.x), plot.right - 1) for v in (self.box_from[0], mx))
+        y0, y1 = sorted(min(max(v, plot.y), plot.bottom - 1) for v in (self.box_from[1], my))
+        if y1 - y0 < 3 * DRAG_PX:
+            y0, y1 = plot.y, plot.bottom - 1
+        if x1 - x0 >= DRAG_PX:
+            box = pygame.Rect(x0, y0, x1 - x0, y1 - y0)
+            tint = pygame.Surface(box.size, pygame.SRCALPHA)
+            tint.fill((255, 255, 255, 22))
+            surface.blit(tint, box.topleft)
+            pygame.draw.rect(surface, (200, 206, 220), box, width=1)
 
     def rainbow(self, size, lo, hi):
         key = (size, lo, hi)
@@ -945,29 +994,15 @@ class App:
         pygame.draw.rect(surface, PANEL_BG, panel)
         pygame.draw.line(surface, PANEL_BORDER, panel.topleft, panel.bottomleft)
         x, w = panel.x + PAD, panel.width - 2 * PAD
-        y = self.draw_tabs(surface, x, panel.y + 12, w)
+        y = self.tabs(surface, x, panel.y + 12, w, TABS, self.tab, self.set_tab)
         if self.tab == "instrument":
             self.draw_instrument_tab(surface, x, y, w)
-        else:
+        elif self.tab == "data":
             self.draw_data_tab(surface, x, y, w)
-
-    def draw_tabs(self, surface, x, y, w):
-        tab_w = w // len(TABS)
-        for i, (key, label) in enumerate(TABS):
-            rect = pygame.Rect(x + i * tab_w, y, tab_w, 34)
-            selected = self.tab == key
-            if not selected and rect.collidepoint(self.mouse):
-                pygame.draw.rect(surface, HOVER, rect, border_radius=6)
-            ts = font(17, bold=selected).render(label, True, TITLE if selected else LABEL)
-            surface.blit(ts, ts.get_rect(center=rect.center))
-            if selected:
-                pygame.draw.line(surface, ACCENT, (rect.x + 10, rect.bottom - 2), (rect.right - 10, rect.bottom - 2), 3)
-            self.hot.append((rect, lambda key=key: self.set_tab(key)))
-        pygame.draw.line(surface, DIVIDER, (x, y + 34), (x + w, y + 34))
-        return y + 34 + 14
+        else:
+            self.draw_compare_tab(surface, x, y, w)
 
     def set_tab(self, key):
-        self.commit_edit()
         self.tab = key
 
     def draw_instrument_tab(self, surface, x, y, w):
@@ -1055,7 +1090,7 @@ class App:
         width_nm = self.bin_nm()
         label = f"{self.bin} px" + (f"  ~ {width_nm:.2g} nm" if width_nm and self.bin > 1 else "")
         y = self.text_row(surface, "Bin", label if self.bin > 1 else "off (1 px)", x, y, w)
-        y = self.slider(surface, x, y, w)
+        y = self.slider(surface, x, y, w, BINS.index(self.bin) / (len(BINS) - 1), self.set_bin)
         y += 12
 
         y = self.section(surface, "ANALYSIS", x, y, w)
@@ -1065,22 +1100,80 @@ class App:
         peak = f"{a['peak']:.4g} at {a['peak_nm']:.1f} nm" if a and "peak" in a else "—"
         self.text_row(surface, "Peak", peak, x, y, w)
 
-    def slider(self, surface, x, y, w):
-        track = pygame.Rect(x + 8, y + 10, w - 16, 6)
-        self.bin_track = track
-        t = BINS.index(self.bin) / (len(BINS) - 1)
-        knob = (track.x + round(t * track.width), track.centery)
-        pygame.draw.rect(surface, (55, 55, 66), track, border_radius=3)
-        pygame.draw.rect(surface, ACCENT, (track.x, track.y, knob[0] - track.x, track.height), border_radius=3)
-        hot = track.inflate(16, 22)
-        r = 10 if (hot.collidepoint(self.mouse) or self.dragging == "bin") else 9
-        pygame.draw.circle(surface, (230, 230, 236), knob, r)
+    def draw_compare_tab(self, surface, x, y, w):
+        half = (w - 10) // 2
+        y = self.section(surface, "SPECTRA", x, y, w)
+        self.button(surface, pygame.Rect(x, y + 4, half, 34), "Add files…", self.choose_compare_files, size=15,
+                    enabled=len(self.compare) < MAX_COMPARE)
+        self.button(surface, pygame.Rect(x + half + 10, y + 4, w - half - 10, 34), "Clear all", self.clear_compare,
+                    enabled=bool(self.compare), size=15)
+        y += 34 + 10
+        if not self.compare:
+            ts = font(15).render("saved spectra to overlay, each its own color", True, LABEL)
+            surface.blit(ts, ts.get_rect(midleft=(x, y + ROW_H // 2)))
+            y += ROW_H
+        for entry in self.compare:
+            y = self.compare_row(surface, entry, x, y, w)
+        y += 14
 
-        def grab():
-            self.dragging = "bin"
-            self.set_bin_from_x(self.mouse[0])
-        self.hot.append((hot, grab))
-        return y + 26
+        y = self.section(surface, "SMOOTHING", x, y, w)
+        width_nm = self.bin_nm()
+        label = f"{self.bin} px" + (f"  ~ {width_nm:.2g} nm" if width_nm and self.bin > 1 else "")
+        y = self.text_row(surface, "Bin", label if self.bin > 1 else "off (1 px)", x, y, w)
+        y = self.slider(surface, x, y, w, BINS.index(self.bin) / (len(BINS) - 1), self.set_bin)
+        y += 12
+
+        y = self.section(surface, "DIFFERENCE", x, y, w)
+        y = self.range_row(surface, "Integrate", "int_lo", "int_hi", x, y, w, True)
+        for which, entry in (("A", self.cmp_a), ("B", self.cmp_b)):
+            y = self.text_row(surface, which, entry.name if entry else "— pick one above", x, y, w,
+                              color=entry.color if entry else LABEL)
+        if self.cmp_a is not None and self.cmp_b is not None:
+            diff = self.integral_of(self.cmp_a) - self.integral_of(self.cmp_b)
+            text = f"{diff:+.5g}  a.u.·nm"
+        else:
+            text = "—"
+        ls = font(16).render("A - B", True, LABEL)
+        surface.blit(ls, ls.get_rect(midleft=(x, y + ROW_H // 2)))
+        vs = font(19, bold=True).render(text, True, TITLE)
+        surface.blit(vs, vs.get_rect(midright=(x + w, y + ROW_H // 2)))
+
+    def compare_row(self, surface, entry, x, y, w):
+        """[swatch] name   integral  [A][B] [×]"""
+        cy = y + ROW_H // 2
+        row = pygame.Rect(x - 6, y + 1, w + 12, ROW_H - 2)
+        if row.collidepoint(self.mouse):
+            pygame.draw.rect(surface, (40, 40, 50), row, border_radius=5)
+        swatch = pygame.Rect(x, cy - 8, 16, 16)
+        if entry.shown:
+            pygame.draw.rect(surface, entry.color, swatch, border_radius=3)
+        else:
+            pygame.draw.rect(surface, shade(entry.color, 0.6), swatch, width=2, border_radius=3)
+        self.hot.append((swatch.inflate(8, 8), lambda: setattr(entry, "shown", not entry.shown)))
+
+        close = pygame.Rect(x + w - 20, cy - 10, 20, 20)
+        b_chip = pygame.Rect(close.x - 6 - 22, cy - 10, 22, 20)
+        a_chip = b_chip.move(-26, 0)
+        for chip, which, picked in ((a_chip, "a", self.cmp_a is entry), (b_chip, "b", self.cmp_b is entry)):
+            fill = shade(entry.color, 0.55) if picked else HOVER if chip.collidepoint(self.mouse) else (44, 44, 54)
+            pygame.draw.rect(surface, fill, chip, border_radius=4)
+            ts = font(14, bold=picked).render(which.upper(), True, TITLE if picked else LABEL)
+            surface.blit(ts, ts.get_rect(center=chip.center))
+            self.hot.append((chip, lambda which=which: self.set_compare(which, entry)))
+        if close.collidepoint(self.mouse):
+            pygame.draw.rect(surface, HOVER, close, border_radius=4)
+        ts = font(17).render("×", True, LABEL)
+        surface.blit(ts, ts.get_rect(center=close.center))
+        self.hot.append((close, lambda: self.remove_compare(entry)))
+
+        f = font(15)
+        value = f.render(f"{self.integral_of(entry):.4g}", True, VALUE if entry.shown else LABEL)
+        value_rect = value.get_rect(midright=(a_chip.x - 10, cy))
+        surface.blit(value, value_rect)
+        name = f.render(clip_text(entry.name, f, value_rect.x - swatch.right - 18), True,
+                        VALUE if entry.shown else LABEL)
+        surface.blit(name, name.get_rect(midleft=(swatch.right + 8, cy)))
+        return y + ROW_H
 
     def draw_live_button(self, surface, rect, ok, live):
         """GO LIVE (dark) / LIVE (red, a pulsing dot); an amber ring while a click waits for the device."""
@@ -1133,152 +1226,22 @@ class App:
         if ok:
             self.hot.append((rect, self.toggle_acquire))
 
-    def section(self, surface, title, x, y, w):
-        ts = font(13, bold=True).render(title, True, SECTION)
-        surface.blit(ts, (x, y))
-        pygame.draw.line(surface, DIVIDER, (x + ts.get_width() + 10, y + ts.get_height() // 2),
-                         (x + w, y + ts.get_height() // 2))
-        return y + ts.get_height() + 6
 
-    def text_row(self, surface, label, value, x, y, w, color=VALUE):
-        ls = font(16).render(label, True, LABEL)
-        surface.blit(ls, ls.get_rect(midleft=(x, y + ROW_H // 2)))
-        f = font(16)
-        vs = f.render(clip_text(value, f, w - ls.get_width() - 16), True, color)
-        surface.blit(vs, vs.get_rect(midright=(x + w, y + ROW_H // 2)))
-        return y + ROW_H
+class Entry:
+    """One spectrum on the Compare tab: the file's, its color, shown or not."""
 
-    def field_row(self, surface, key, label, x, y, w, ok):
-        ls = font(16).render(label, True, LABEL)
-        surface.blit(ls, ls.get_rect(midleft=(x, y + ROW_H // 2)))
-        self.value_box(surface, key, pygame.Rect(x + w - 130, y + 3, 130, ROW_H - 6), ok)
-        return y + ROW_H
+    def __init__(self, spec, path, color):
+        self.spec, self.path, self.color = spec, path, color
+        self.name = os.path.splitext(os.path.basename(path))[0]
+        self.shown = True
+        self.curve = plotting.CurveImage()
+        self._binned = (None, None)                     # (bin, (nm, y))
 
-    def text_field_row(self, surface, key, label, placeholder, x, y, w):
-        ls = font(16).render(label, True, LABEL)
-        surface.blit(ls, ls.get_rect(midleft=(x, y + ROW_H // 2)))
-        box = pygame.Rect(x + 70, y + 3, w - 70, ROW_H - 6)
-        self.value_box(surface, key, box, True, placeholder=placeholder, align="left")
-        return y + ROW_H
-
-    def range_row(self, surface, label, low_key, high_key, x, y, w, ok, dim=False):
-        """low – high: two values to type (Y range: while auto-scaling, the fitted range, dimmed)."""
-        ls = font(16).render(label, True, LABEL)
-        surface.blit(ls, ls.get_rect(midleft=(x, y + ROW_H // 2)))
-        box_w = 84
-        high = pygame.Rect(x + w - box_w, y + 3, box_w, ROW_H - 6)
-        low = high.move(-box_w - 18, 0)
-        self.value_box(surface, low_key, low, ok, dim=dim or self.field_value(low_key) is None)
-        dash = font(16).render("–", True, LABEL)
-        surface.blit(dash, dash.get_rect(center=((low.right + high.x) // 2, low.centery)))
-        self.value_box(surface, high_key, high, ok, dim=dim or self.field_value(high_key) is None)
-        return y + ROW_H
-
-    def value_box(self, surface, key, box, ok, dim=False, placeholder="", align="right"):
-        """A value to click and type into: the text being typed, or the value
-        (amber while it's on its way to the device)."""
-        f = font(17 if align == "right" else 16)
-        clip = surface.get_clip()
-        if self.editing == key:
-            pygame.draw.rect(surface, (24, 24, 30), box, border_radius=5)
-            pygame.draw.rect(surface, ACCENT, box, width=2, border_radius=5)
-            ts = f.render(self.text, True, TITLE)
-            surface.set_clip(box.inflate(-6, 0))
-            if align == "right" or ts.get_width() > box.width - 20:
-                text_rect = ts.get_rect(midright=(box.right - 12, box.centery))
-            else:
-                text_rect = ts.get_rect(midleft=(box.x + 8, box.centery))
-            if self.fresh and self.text:                # selected: typing replaces it
-                pygame.draw.rect(surface, shade(ACCENT, 0.45), text_rect.inflate(4, 2), border_radius=3)
-            surface.blit(ts, text_rect)
-            surface.set_clip(clip)
-            if int(time.monotonic() * 2) % 2 == 0:
-                cx = text_rect.right + 2
-                pygame.draw.line(surface, TITLE, (cx, box.y + 6), (cx, box.bottom - 7), 2)
-        else:
-            if ok and box.collidepoint(self.mouse):
-                pygame.draw.rect(surface, HOVER, box, border_radius=5)
-            elif align == "left":
-                pygame.draw.rect(surface, (44, 44, 54), box, border_radius=5)
-            pending = self.sent.get(key)
-            value = pending[0] if pending else self.field_value(key)
-            text = format_value(key, value) if ok else "—"
-            color = PENDING if pending else LABEL if dim else VALUE
-            if not text and placeholder:
-                text, color = placeholder, (95, 95, 110)
-            ts = f.render(clip_text(text, f, box.width - 16), True, color)
-            if align == "right":
-                surface.blit(ts, ts.get_rect(midright=(box.right - 8, box.centery)))
-            else:
-                surface.blit(ts, ts.get_rect(midleft=(box.x + 8, box.centery)))
-            if ok:
-                self.hot.append((box, lambda: self.start_edit(key)))
-
-    def toggle_row(self, surface, label, on, pending, callback, x, y, w, ok, hint=""):
-        ls = font(16).render(label, True, LABEL)
-        surface.blit(ls, ls.get_rect(midleft=(x, y + ROW_H // 2)))
-        track = pygame.Rect(x + w - 46, y + ROW_H // 2 - 11, 46, 22)
-        if hint:                                        # its key, faintly
-            hs = font(13).render(hint, True, SECTION)
-            surface.blit(hs, hs.get_rect(midright=(track.x - 10, track.centery)))
-        color = GO if on and ok else (70, 70, 88) if ok else (55, 55, 64)
-        if pending:
-            color = shade(PENDING, 0.7)
-        pygame.draw.rect(surface, color, track, border_radius=11)
-        knob_x = track.right - 11 if on else track.x + 11
-        pygame.draw.circle(surface, (230, 230, 236) if ok else (120, 120, 130), (knob_x, track.centery), 8)
-        if ok:
-            self.hot.append((track.inflate(8, 8), callback))
-        return y + ROW_H
-
-    def draw_status_bar(self, surface, bar):
-        pygame.draw.rect(surface, (30, 30, 37), bar)
-        pygame.draw.line(surface, DIVIDER, bar.topleft, bar.topright)
-        f = font(15)
-        text, color = "", LABEL
-        if self.note and time.monotonic() - self.note[2] < NOTE_SECONDS:
-            text, color = self.note[0], self.note[1]
-        elif self.d and self.d.get("message"):
-            text, color = self.d["message"], WARN
-        saved = self.values().get("saved")
-        if saved and os.path.isabs(saved):             # somewhere else: just its name
-            saved = os.path.basename(saved)
-        right = f.render(clip_text(f"saved  {saved}", f, bar.width // 2), True, LABEL) if saved else None
-        room = bar.width - 2 * PAD - (right.get_width() + 24 if right else 0)
-        if text:
-            ts = f.render(clip_text(text, f, room), True, color)
-            surface.blit(ts, ts.get_rect(midleft=(bar.x + PAD, bar.centery)))
-        if right:
-            surface.blit(right, right.get_rect(midright=(bar.right - PAD, bar.centery)))
-
-    def draw_modal(self, surface):
-        title, text, ok_label, on_ok = self.modal
-        shade_layer = pygame.Surface(surface.get_size(), pygame.SRCALPHA)
-        shade_layer.fill((0, 0, 0, 140))
-        surface.blit(shade_layer, (0, 0))
-        box = pygame.Rect(0, 0, 440, 190)
-        box.center = surface.get_rect().center
-        pygame.draw.rect(surface, PANEL_BG, box, border_radius=10)
-        pygame.draw.rect(surface, PANEL_BORDER, box, width=1, border_radius=10)
-        ts = font(20).render(title, True, TITLE)
-        surface.blit(ts, (box.x + 20, box.y + 18))
-        f, line, y = font(16), "", box.y + 56
-        for word in text.split():                               # wrap the text
-            if f.size(f"{line} {word}".strip())[0] > box.width - 40:
-                surface.blit(f.render(line, True, LABEL), (box.x + 20, y))
-                line, y = word, y + 22
-            else:
-                line = f"{line} {word}".strip()
-        surface.blit(f.render(line, True, LABEL), (box.x + 20, y))
-
-        def ok():
-            self.modal = None
-            on_ok()
-
-        def cancel():
-            self.modal = None
-        self.button(surface, pygame.Rect(box.right - 250, box.bottom - 52, 110, 36), "Cancel", cancel)
-        self.button(surface, pygame.Rect(box.right - 130, box.bottom - 52, 110, 36), ok_label, ok, style="go")
+    def data(self, n):
+        """(nm, y) binned by n pixels."""
+        if self._binned[0] != n:
+            self._binned = (n, bin_spectrum(self.spec.nm, self.spec.y, n))
+        return self._binned[1]
 
 
 def main():

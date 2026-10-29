@@ -1,0 +1,59 @@
+{
+  "devices": [
+    {
+      "name": "zaber",
+      "driver": "zaber_stage",
+      "options": {
+        "port": "sim://",
+        "stage": 0,
+        "baud": 115200
+      }
+    },
+    {
+      "name": "band",
+      "driver": "filter_band",
+      "options": {
+        "port": "sim://",
+        "baud": 115200
+      }
+    },
+    {
+      "name": "pm100d",
+      "driver": "pm100d_meter",
+      "options": {
+        "address": "sim://"
+      }
+    },
+    {
+      "name": "pda45",
+      "driver": "pda45",
+      "options": {
+        "tagger": "sim://",
+        "daq": "sim://",
+        "ai_range": 0.5
+      }
+    },
+    {
+      "name": "flipper",
+      "driver": "flip_mirror",
+      "options": {
+        "mirror": "detection",
+        "channel": "sim://"
+      }
+    },
+    {
+      "name": "superk",
+      "driver": "superk_laser",
+      "options": {
+        "port": "sim://"
+      }
+    },
+    {
+      "name": "spectrometer",
+      "driver": "ccs200_spectrometer",
+      "options": {
+        "address": "sim://"
+      }
+    }
+  ]
+}

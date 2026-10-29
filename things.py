@@ -779,13 +779,22 @@ def resolve_folder(folder):
     return os.path.normpath(folder if os.path.isabs(folder) else os.path.join(APP_DIR, folder))
 
 
+def run_folder_csv(path):
+    """A run's own folder holds a CSV named after it (<name>/<name>.csv): its path, else None."""
+    csv_path = os.path.join(path, os.path.basename(path) + ".csv")
+    return csv_path if os.path.isfile(csv_path) else None
+
+
 def list_datasets(folder):
-    """[(file name, path, modified time)] of the CSV files in folder, newest first."""
+    """[(file name, path, modified time)] of the CSV files in folder, and of the
+    run folders in it (one CSV each), newest first."""
     out = []
     for name in os.listdir(folder):
         path = os.path.join(folder, name)
         if name.lower().endswith(".csv") and os.path.isfile(path):
             out.append((name, path, os.path.getmtime(path)))
+        elif os.path.isdir(path) and (csv_path := run_folder_csv(path)):
+            out.append((os.path.basename(csv_path), csv_path, os.path.getmtime(csv_path)))
     return sorted(out, key=lambda f: f[2], reverse=True)
 
 
@@ -885,17 +894,18 @@ ARCHIVE = "archive"              # the group listed last (old runs out of the wa
 
 
 def list_groups(folder):
-    """[(subfolder, number of CSV files)] in a data folder: its groups, by
-    name, with "archive" last. Hidden / underscore folders are skipped."""
+    """[(subfolder, number of runs)] in a data folder: its groups, by name,
+    with "archive" last. Hidden / underscore folders and run folders (a run,
+    not a group) are skipped."""
     out = []
     try:
         entries = sorted(os.scandir(folder), key=lambda e: (e.name.lower() == ARCHIVE, e.name.lower()))
     except OSError:
         return out
     for entry in entries:
-        if entry.is_dir() and not entry.name.startswith((".", "_")):
+        if entry.is_dir() and not entry.name.startswith((".", "_")) and not run_folder_csv(entry.path):
             try:
-                count = sum(1 for f in os.scandir(entry.path) if f.is_file() and f.name.lower().endswith(".csv"))
+                count = len(list_datasets(entry.path))
             except OSError:
                 count = 0
             out.append((entry.name, count))
@@ -904,16 +914,21 @@ def list_groups(folder):
 
 def merged_hints(root, folder):
     """A group's graphing hints: the data folder's canvas.json (where scripts
-    write it), with the group's own, if it has one, on top."""
+    write it), with the group's own, if it has one, on top. A run folder's
+    canvas.json names its run (canvas_run writes the label next to the CSV)."""
     hints = read_folder_file(root)
+    runs = dict(hints["runs"]) if isinstance(hints.get("runs"), dict) else {}
     if folder != root:
         own = read_folder_file(folder)
         if own.get("plot"):
             hints["plot"] = own["plot"]
-        runs = dict(hints["runs"]) if isinstance(hints.get("runs"), dict) else {}
         if isinstance(own.get("runs"), dict):
             runs.update(own["runs"])
-        hints["runs"] = runs
+    for _name, path, _mtime in list_datasets(folder):
+        here = os.path.dirname(path)
+        if here != folder and isinstance((labels := read_folder_file(here).get("runs")), dict):
+            runs.update(labels)
+    hints["runs"] = runs
     return hints
 
 
@@ -945,7 +960,9 @@ class Graph(YScale, Thing):
     Groups: subfolders of the data folder (e.g. archive/, a series of
     runs) — the Group stepper picks one; the Datasets list then holds only
     its runs, Latest is its newest, and each group keeps its own selection.
-    Scripts write to the data folder itself, "(main folder)".
+    Scripts write to the data folder itself, "(main folder)". A folder
+    holding a CSV of its own name (<run>/<run>.csv, with the run's other
+    files) is one run, listed with the others, not a group.
 
     X / Y cycle the columns the folder's script declared (its canvas.json —
     e.g. power against count rate or voltage for the detector sweep), with
@@ -7392,15 +7409,12 @@ class Spectrometer(YScale, Device):
                     surface.blit(ts, r)
 
 
-# ---- Spectrometer app: launches spectrometer_gui.py ------------------------------
-APP_GUI_SCRIPT = os.path.join(APP_DIR, "spectrometer_gui.py")
-APP_ICON = os.path.join(APP_DIR, "assets", "spectrometer.png")
-APP_LOG = os.path.join(SAVES_DIR, "spectrometer_app.log")   # the app's output (it has no console)
+# ---- App launchers: the lab's app windows (gui_kit), opened from the canvas ----------
 APP_CHECK_SECONDS = 0.5             # how often the world looks whether the app is still open
 APP_CLOSE_GRACE_SECONDS = 5.0       # asked to close, it gets this long before it's ended outright
 APP_STATE_COLORS = {"open": (90, 220, 120), "starting": (240, 190, 60), "closing": (240, 190, 60),
                     "closed": (110, 110, 120)}
-_app_icons = {}                     # size -> the icon scaled (module-level: never sent to players)
+_app_icons = {}                     # (icon, size) -> the icon scaled (module-level: never sent to players)
 
 
 def windowed_python():
@@ -7434,7 +7448,7 @@ def is_python_process(pid):
 
 
 class _AppWatch:
-    """The world's bookkeeping for a Spectrometer app object (not sent, not saved)."""
+    """The world's bookkeeping for an app launcher object (not sent, not saved)."""
 
     def __init__(self):
         self.proc = None             # the Popen of the app this session started
@@ -7442,27 +7456,32 @@ class _AppWatch:
         self.close_asked = None      # when Close was pressed (monotonic), until it's gone
 
 
-class SpectrometerApp(Thing):
-    """A launcher for the spectrometer's own window (spectrometer_gui.py): the
-    app's icon, and a round button — ▶ (green) opens it on the PC running the
+class AppLauncher(Thing):
+    """A launcher for one of the lab's app windows (gui_kit.py: each its own
+    program, reaching the devices through the instrument server): the app's
+    icon, and a round button — ▶ (green) opens it on the PC running the
     world, ✕ (red) closes it. Closing it there by hand works too: the object
     sees it and shows ▶ again. Close asks the window to close (as its own ✕
     would), and ends it outright if it hasn't after a few seconds. The app's
-    output goes to saves/spectrometer_app.log (it runs without a console), and
-    the object says so if it ends with an error. It knows its app across a
-    canvas restart (by the process id, checked to still be Python)."""
+    output goes to saves/<LOG_NAME> (it runs without a console), and the object
+    says so if it ends with an error. It knows its app across a canvas restart
+    (by the process id, checked to still be Python).
 
-    TYPE = "spectrometer_app"
-    MENU_LABEL = "Add spectrometer app"
-    NAME = "Spectrometer app"
+    A subclass names its app: TYPE, MENU_LABEL, NAME, APP_NAME (shown on the
+    object), SCRIPT, ICON_PATH, LOG_NAME, and app_args() for its command line.
+    Without a TYPE (this class) it isn't an object type of its own."""
+
     CATEGORY = "Devices"
     SIZE = (270, 84)
     DOT_COLOR = (90, 220, 120)
-    PROPS = [Prop("scale", "Size", "float", 1.0, min=0.25, max=50, unit="×",
-                  prompt="Size (1 = normal, 2 = twice as big):"),
-             Prop("device", "Device", "str", Spectrometer.DEFAULT_DEVICE,
-                  prompt="The spectrometer's name on the instrument server:"),
-             Prop("pid", kind="data", default=None, hidden=True)]      # the open app's process (saved)
+    APP_NAME = "App"
+    SCRIPT = None                   # the app's .py, in APP_DIR
+    ICON_PATH = None                # its icon, a .png
+    LOG_NAME = "app.log"            # in SAVES_DIR
+    SCALE_PROP = Prop("scale", "Size", "float", 1.0, min=0.25, max=50, unit="×",
+                      prompt="Size (1 = normal, 2 = twice as big):")
+    PID_PROP = Prop("pid", kind="data", default=None, hidden=True)      # the open app's process (saved)
+    PROPS = [SCALE_PROP, PID_PROP]
     COPY_SKIP = ("pid",)            # a copy launches its own
 
     def __init__(self, *args, **kwargs):
@@ -7471,6 +7490,10 @@ class SpectrometerApp(Thing):
         self.problem = ""           # why it couldn't start, or how it ended
         self._watch = _AppWatch()
         self._button_hover = False
+
+    def app_args(self):
+        """The app's command-line arguments (after the script)."""
+        return []
 
     # --- The app (in the world) -----------------------------------------------------------
     def is_open(self):
@@ -7495,7 +7518,7 @@ class SpectrometerApp(Thing):
             return
         if self.pid is not None or w.proc is not None:  # it's gone: closed here or by hand
             if code not in (None, 0) and w.close_asked is None:
-                self.problem = f"the app ended with an error (exit code {code}) — see saves/spectrometer_app.log"
+                self.problem = f"the app ended with an error (exit code {code}) — see saves/{self.LOG_NAME}"
             w.proc, w.close_asked = None, None
             self.pid = None
             self._save(None)
@@ -7506,9 +7529,9 @@ class SpectrometerApp(Thing):
             return
         try:
             os.makedirs(SAVES_DIR, exist_ok=True)
-            with open(APP_LOG, "w", encoding="utf-8") as log:
+            with open(os.path.join(SAVES_DIR, self.LOG_NAME), "w", encoding="utf-8") as log:
                 self._watch.proc = subprocess.Popen(
-                    [windowed_python(), APP_GUI_SCRIPT, "--device", self.device or Spectrometer.DEFAULT_DEVICE],
+                    [windowed_python(), os.path.join(APP_DIR, self.SCRIPT)] + self.app_args(),
                     cwd=APP_DIR, stdout=log, stderr=subprocess.STDOUT,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as e:
@@ -7604,15 +7627,15 @@ class SpectrometerApp(Thing):
         icon = lay["icon"]
         if icon.width >= 8 and seen.colliderect(icon):
             if icon.width <= 512:
-                img = _app_icons.get(icon.width)
+                img = _app_icons.get((self.ICON_PATH, icon.width))
                 if img is None:
                     try:
-                        img = pygame.transform.smoothscale(pygame.image.load(APP_ICON).convert(), icon.size)
-                    except (pygame.error, FileNotFoundError):
+                        img = pygame.transform.smoothscale(pygame.image.load(self.ICON_PATH).convert(), icon.size)
+                    except (pygame.error, FileNotFoundError, TypeError):
                         img = False
-                    if len(_app_icons) > 40:
+                    if len(_app_icons) > 80:
                         _app_icons.clear()
-                    _app_icons[icon.width] = img
+                    _app_icons[(self.ICON_PATH, icon.width)] = img
                 if img:
                     surface.blit(img, icon)
             draw_rect(surface, (8, 8, 10), icon, width=max(1, s // 60), border_radius=max(2, s // 14))
@@ -7624,7 +7647,7 @@ class SpectrometerApp(Thing):
         size = round(s * 0.2)
         if size >= 8 and room > 20:
             font = get_font(size, "bahnschrift")
-            ts = font.render(clip_text(self.text or "Spectrometer", font, room), True, (214, 218, 230))
+            ts = font.render(clip_text(self.text or self.APP_NAME, font, room), True, (214, 218, 230))
             surface.blit(ts, ts.get_rect(bottomleft=(text_x, rect.centery)))
             note = {"open": "open", "starting": "starting…", "closing": "closing…"}.get(self.app_state, "closed")
             small = get_font(max(8, round(size * 0.78)), "bahnschrift")
@@ -7655,6 +7678,53 @@ class SpectrometerApp(Thing):
             else:                                     # a turning arc while it starts / closes
                 a = world_time() * 6
                 draw_arc(surface, ink, button.inflate(-r, -r), a, a + 4.2, max(2, round(r * 0.18)))
+
+
+
+class SpectrometerApp(AppLauncher):
+    """Opens the spectrometer's own window (spectrometer_gui.py) for its device."""
+
+    TYPE = "spectrometer_app"
+    MENU_LABEL = "Add spectrometer app"
+    NAME = "Spectrometer app"
+    APP_NAME = "Spectrometer"
+    SCRIPT = "spectrometer_gui.py"
+    ICON_PATH = os.path.join(APP_DIR, "assets", "spectrometer.png")
+    LOG_NAME = "spectrometer_app.log"
+    PROPS = [AppLauncher.SCALE_PROP,
+             Prop("device", "Device", "str", Spectrometer.DEFAULT_DEVICE,
+                  prompt="The spectrometer's name on the instrument server:"),
+             AppLauncher.PID_PROP]
+
+    def app_args(self):
+        return ["--device", self.device or Spectrometer.DEFAULT_DEVICE]
+
+
+class PowerSweepApp(AppLauncher):
+    """Opens the Power Sweep window (power_sweep_gui.py): the ND filter stage
+    stepped through positions, the power at each on the PM100D, then the
+    counts at each on the PDA45."""
+
+    TYPE = "power_sweep_app"
+    MENU_LABEL = "Add power sweep app"
+    NAME = "Power Sweep app"
+    APP_NAME = "Power Sweep"
+    SCRIPT = "power_sweep_gui.py"
+    ICON_PATH = os.path.join(APP_DIR, "assets", "power_sweep.png")
+    LOG_NAME = "power_sweep_app.log"
+
+
+class QuantumYieldApp(AppLauncher):
+    """Opens the Quantum Yield window (quantum_yield_gui.py): an emission spectrum
+    and the detector's spectral response, from files, toward the quantum yield."""
+
+    TYPE = "quantum_yield_app"
+    MENU_LABEL = "Add quantum yield app"
+    NAME = "Quantum Yield app"
+    APP_NAME = "Quantum Yield"
+    SCRIPT = "quantum_yield_gui.py"
+    ICON_PATH = os.path.join(APP_DIR, "assets", "quantum_yield.png")
+    LOG_NAME = "quantum_yield_app.log"
 
 
 # ---- Flip mirror: a New Focus flipper on the NI 6363 --------------------------

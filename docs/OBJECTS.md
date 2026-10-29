@@ -705,8 +705,8 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   Scripts (and the spectrometer GUI) use `spectrometer_client.py` — `Spectrometer().connect()`,
   `set(...)` (waits until applied), `acquire()`, `take_background()`, `save(sample=…)` — over
   their own server connection, alongside the canvas; `decode_spectrum` lives there too.
-  `spectrometer_gui.py` is a window of its own in the object's look (pygame; `plotting.py` draws
-  the curve, `wavelength_rgb` lives there now), in two tabs. *Instrument*: GO LIVE (Space), ACQUIRE
+  `spectrometer_gui.py` is a window of its own in the object's look (pygame on `gui_kit.py`; `plotting.py` draws
+  the curve, `wavelength_rgb` lives there now), in three tabs. *Instrument*: GO LIVE (Space), ACQUIRE
   ×N (a bar fills 1 / N … N / N; click to stop early), the settings (click, type, Enter / Tab;
   amber until applied), Auto-scale y (**A**; the object's YScale behavior), background, readings.
   *Data*: Load… a saved spectrum to view, Save (name, notes; **Ctrl+S**), Open folder, a Bin slider
@@ -716,7 +716,12 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   bottom. On the plot: drag a band to zoom into those wavelengths (y keeps auto-scaling) or a box
   to zoom in y too (y then holds), the wheel zooms around the mouse, right-drag pans, a double-click
   shows it all; the mouse reads off the wavelength and intensity under it. Zooming is only the
-  view — the integral keeps its own range. The client has `load_spectrum`, `bin_spectrum` and `integrate` for scripts. Outputs
+  view — the integral keeps its own range. *Compare*: Add files… (several at once) overlays saved
+  spectra, each its own color (a swatch to click: hide / show; × takes it off; up to 10), with each
+  one's integral beside it; the cursor lists every curve's value. Pick A and B on the rows: **A - B**
+  is the difference of their integrals over the same Integrate from – to and Bin as the Data tab
+  (each of its own binned curve). The screen shows the compared spectra while that tab is open
+  (chip: COMPARE n); the device keeps running underneath. The client has `load_spectrum`, `bin_spectrum` and `integrate` for scripts. Outputs
   `peak_nm`, `peak`, `total`, `saturated` (raw, before correction, ≥ 0.98). ThorSpectra (or a
   script) must let go of it first.
   **Transfer:** the world sends players all device data whenever it changes, so a scan is packed:
@@ -732,16 +737,94 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   and label at the peak, SATURATED in the corner. **Auto-scale y** on (default): the axis fits
   each scan (0 to a little over its top); off: it freezes there (Y from / Y to, editable), so
   a growing or fading signal can be watched on a steady scale. Off-screen parts (zoomed far in) skip their text.
-- **Spectrometer app** (canvas object, Devices): a launcher for `spectrometer_gui.py` — the app's
-  icon (`assets/spectrometer.png` / `.ico`, from a real spectrum, the curve thickened to read at
-  taskbar size), its name and state, and a round button: **▶** (green) opens the app on the PC
-  running the world (`pythonw`, no console; output to `saves/spectrometer_app.log`), **✕** (red)
-  closes it — politely (`taskkill`, as its own ✕ would), outright if it's still there after 5 s;
-  amber with a turning arc while it starts / closes. Closing the window by hand works too (the
-  object shows ▶ again); an error exit shows on the object and in the panel. Settings: Size,
-  Device (passed as `--device`). The process id is saved, so after a canvas restart it still
-  knows its app; a saved id is only ever acted on while it's a python(w).exe. The app sets its
-  own taskbar identity (`Yaakov.SpectrometerApp`) so Windows shows its icon, not Python's.
+- **Apps** — windows of their own (each its own program), reaching the devices only through the
+  instrument server, so they run beside the canvas and see the same devices. **`gui_kit.py`** is
+  what they share: the look (the canvas's colors and font), `BaseApp` (the window with its own
+  taskbar identity and icon, the frame loop, clicks via `self.hot`, click-to-type values — Tab,
+  Esc, amber while on their way — a confirm dialog, notes in the status bar) and its widgets
+  (buttons, a progress button, tabs, sections, value / range / choice / toggle rows, a slider), and
+  `Plot`: an x-y plot of a few series, linear or log axes, on the instrument's dark screen, with the
+  spectrometer's mouse (drag a band / box to zoom, wheel, right-drag pan, double-click: all,
+  the nearest point read off; points ≤ 0 on a log axis are counted, not drawn). A new app
+  subclasses `BaseApp` and fills in `update()` / `draw()` (+ its fields), and gets a launcher by
+  subclassing `AppLauncher` in things.py (SCRIPT, ICON_PATH, LOG_NAME, `app_args()`) — the whole
+  recipe, step by step: [APPS.md](APPS.md).
+  **Trying an app without the bench:** `CANVAS_DEVICES=devices_sim.json` makes the instrument
+  server load that file instead (pretend versions of the bench's devices; the sim Zaber chain's
+  stage 0 has the ND's ~100 mm travel), and `CANVAS_INSTRUMENT_PORT` puts it beside the real one;
+  `power_sweep_gui.py --sim` sets both (port 47899). The sim meter and detector don't see the ND
+  filter — their numbers are noise around a constant, so dark-subtracted points can be ≤ 0.
+- **App launchers** (canvas objects, Devices; `AppLauncher` in things.py): the app's icon, its
+  name and state, and a round button: **▶** (green) opens the app on the PC running the world
+  (`pythonw`, no console; output to `saves/<app>_app.log`), **✕** (red) closes it — politely
+  (`taskkill`, as its own ✕ would), outright if it's still there after 5 s; amber with a turning
+  arc while it starts / closes. Closing the window by hand works too (the object shows ▶ again);
+  an error exit shows on the object and in the panel. The process id is saved, so after a canvas
+  restart it still knows its app; a saved id is only ever acted on while it's a python(w).exe.
+  Each app sets its own taskbar identity (`Yaakov.<Name>App`) so Windows shows its icon, not
+  Python's. **Spectrometer app**: `spectrometer_gui.py` (icon `assets/spectrometer.png` / `.ico`,
+  from a real spectrum, the curve thickened to read at taskbar size); settings Size, Device (passed
+  as `--device`). **Power Sweep app**: `power_sweep_gui.py` (icon `assets/power_sweep.png` /
+  `.ico`: power stepping down evenly over an ND gradient); setting Size. **Quantum Yield app**:
+  `quantum_yield_gui.py` (icon `assets/quantum_yield.png` / `.ico`: a laser line, a cutoff, and
+  the emission beyond it shaded); setting Size.
+- **Power Sweep** (`power_sweep_gui.py`, its engine `power_sweep.py`): the ND filter stage
+  (`zaber`) stepped from Start to Stop (default 90 → 60 mm: dark to bright), Points of them, spaced
+  **evenly in power** (default) or in mm. Even in power: the filter's density is linear in
+  position (OD per mm, default 0.0521 from the 550 nm fit in `scripts/power_to_position.py`), so
+  the powers are spread evenly between the two ends' and turned into positions — big steps at the
+  dark end, small at the bright; the ends are exact and a wrong slope only makes the steps less
+  even. Two tabs, each a plot with an *Instrument* / *Data* panel. **Power vs position**: RUN POWER
+  SWEEP — the band centered on Wavelength and the PM100D's correction set to it; mirror down, the
+  meter's dark (its zero); mirror up; at each position: move, Settle, throw away the reading under
+  way, average Samples (minus the dark). **Counts vs power**: RUN COUNTS SWEEP — the PDA45 at the
+  power sweep's own positions (each point gets the power measured there): mirror up, its dark
+  counts; mirror down; at each: move, Settle, average Samples gates (minus the dark; overflows
+  summed). *Run both*: one, then the other. The detection flip mirror is the shutter (up: light on
+  the PM100D, the sphere dark; down: the other way round) and goes back where it was afterwards; it
+  must have a known position (sync it on the canvas), and the stage and band must be homed. **The
+  laser:** each sweep turns the SuperK's emission on itself (its `emission_on` action — refused
+  while the interlock is open, which the sweep reports), waits until it says it's on, and waits
+  *Laser warm-up* (default 5 s, counted from then — the band moves meanwhile) before the first
+  reading; it turns it off at the end, and after a stop or an error. *Run both* keeps it on
+  between the two sweeps (one warm-up). A laser already on is used as it is (no warm-up) and still
+  turned off at the end; `--laser ""` leaves the laser alone (another source), and `--laser
+  cobolt_…` drives a Cobolt the same way. The header chip says PREPARING / LASER WARMING UP · 3 s
+  before the first point. A reading is "fresh" when it differs from
+  the one before (the server's values have no timestamp) or after a reading period with none.
+  Stop (the run button) keeps the points so far. *Data*: what's shown (run, time, dark), Load… /
+  Open folder, Save (Name, Notes, **Ctrl+S**), log axes. Saves go to
+  `experiments/power_sweep/<date>/<HHMMSS>[_name]_power.csv` / `_counts.csv`: `# key: value`
+  header lines (every setting, the dark, the devices, times), then the columns (`power_W`,
+  `power_std_W`, `power_raw_W` / `count_rate`, `count_rate_std`, `count_rate_raw`, `overflows`,
+  with `index`, `target_mm`, `position_mm`). Saving a counts run saves its power run first if it
+  isn't, and names it (`power_file`); loading a counts file loads its power run too, and a loaded
+  power run is what the next counts sweep follows. Settings are kept in
+  `saves/power_sweep_settings.json`. Scripts: `Sweeper().connect()`, `measure_power(Settings(...))`,
+  `measure_counts(settings, power_run)`, `save_run`, `load_run`, `sweep_positions`.
+- **Quantum Yield** (`quantum_yield_gui.py`, its engine `quantum_yield.py`): no devices and no
+  instrument server — it reads files other tools wrote, and numbers typed in. Three tabs, each a
+  plot with its own panel. **Emission spectrum**: Load… (**Ctrl+O**) a spectrum the spectrometer
+  saved; *Integrate* **From** (400 nm) **to the cutoff** (typed, the slider, or ← / → by 0.5 nm,
+  Shift ×10; empty: the spectrum's start / end) — that part is filled under the curve, and its
+  integral (a.u.·nm, trapezoids on the raw spectrum, ends interpolated), range and share of the
+  whole are shown; Bin is for viewing only. **Detector response**: Load… a
+  `scripts/spectral_response_quick.py` run's `.csv` — its group (the folder, e.g. *PLA cap*), when
+  taken, the wavelengths (failed rows, with blanks, left out and counted), the dark rate and power;
+  plotted per photon or per mW, log axis optional. **Measurement**: the quantum yield,
+  QY = N emitted / N absorbed. N emitted = C · ∫P(λ)λ dλ / ∫P(λ)λ η(λ) dλ over From to the cutoff —
+  P the emission (power per nm, any scale), λ making it photon flux (hc cancels), η the response
+  per photon (linearly interpolated, held at the nearest measured value past the run's
+  wavelengths — a warning says what share of the integrated photons that touches), C the typed
+  *Count rate* minus *Dark* (counts/s; `1.2M`, `850k` accepted). N absorbed = P λ / hc from the
+  typed *Absorbed power* (`2.1 mW`, `350 µW`, `1e-3 W`; a bare number is mW) and *Excitation*
+  wavelength. Shown: the range, the mean response η̄ (= C / N emitted), both photon rates and the
+  QY (also on the header chip). The screen: P·λ and η, each normalized to its peak, the range
+  tinted. The range, bin, typed numbers, display choices and the last files loaded are kept in
+  `saves/quantum_yield_settings.json` (the files reload at start). `--emission` / `--response`
+  load given files. Scripts: `load_emission`, `emission_integral(nm, y, lo, hi)`, `load_response`,
+  `emitted_photon_rate(nm, p, response, counts_per_s, lo, hi)`,
+  `absorbed_photon_rate(power_W, wavelength_nm)`.
 - **Galvo** (`drivers/galvo_scanner.py`, canvas object *Galvo*): the X/Y scan mirrors on the
   Swabian Pulse Streamer's two analog outputs. Wraps the lab drivers `../hardware drivers/galvo.py`
   (positions, scan patterns, pixel clock) and `pulse_streamer.py` (the box; its `IP_ADDRESS` is

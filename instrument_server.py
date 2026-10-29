@@ -68,7 +68,8 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("CANVAS_INSTRUMENT_PORT", 47800))   # keep in sync with instruments.py
                                        # (tests set the variable so they never touch the real server)
 HERE = os.path.dirname(os.path.abspath(__file__))
-CONFIG = os.path.join(HERE, "devices.json")
+CONFIG = os.path.join(HERE, os.environ.get("CANVAS_DEVICES", "devices.json"))   # devices_sim.json: pretend
+                                       # hardware (with another CANVAS_INSTRUMENT_PORT, beside the real server)
 DRIVERS_DIR = os.path.join(HERE, "drivers")
 RETRY_SECONDS = 3                      # first retry after a failure; doubles each time …
 RETRY_MAX_SECONDS = 60                 # … up to this

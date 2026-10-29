@@ -171,6 +171,12 @@ class CurveImage:
                 filled_top, filled_bot = np.nan_to_num(top, nan=-np.inf), np.nan_to_num(bot, nan=np.inf)
                 np.maximum.at(filled_top, c[inside], fy[inside])
                 np.minimum.at(filled_bot, c[inside], fy[inside])
+                # … and the curve where it crosses into the next column on each side, so a
+                # steep edge joins up instead of leaving gaps between columns
+                edge = np.interp(np.arange(ox - 0.5, ox + vis.width + 0.5), px, fy, left=np.nan, right=np.nan)
+                for side in (edge[:-1], edge[1:]):
+                    filled_top = np.where(np.isfinite(side), np.maximum(filled_top, side), filled_top)
+                    filled_bot = np.where(np.isfinite(side), np.minimum(filled_bot, side), filled_bot)
                 top = np.where(np.isfinite(filled_top), filled_top, np.nan)
                 bot = np.where(np.isfinite(filled_bot), filled_bot, np.nan)
             rows = np.arange(vis.height)[:, None]

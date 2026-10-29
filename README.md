@@ -35,9 +35,18 @@ The window opens to a **home screen**:
 The instrument server (`instrument_server.py`, the hardware) starts on its own when a device
 object connects.
 
-The spectrometer also has a window of its own, next to (or without) the canvas:
-`python spectrometer_gui.py` — live preview, averaged acquires, saving, loading, binning and integrals
-(or place a *Spectrometer app* object on the canvas: its ▶ opens the window, ✕ closes it).
+Some instruments also have apps: windows of their own, next to (or without) the canvas, on the
+same instrument server (place the app's object on the canvas: its ▶ opens the window, ✕ closes it):
+- `python spectrometer_gui.py` (*Spectrometer app*) — live preview, averaged acquires, saving,
+  loading, binning and integrals, and comparing saved spectra (overlaid, A - B of their integrals).
+- `python power_sweep_gui.py` (*Power Sweep app*) — the ND filter stepped through positions: power
+  vs position on the PM100D, then counts vs power on the PDA45. `--sim` tries it on pretend
+  hardware (its own server, `devices_sim.json`), so nothing on the bench moves.
+- `python quantum_yield_gui.py` (*Quantum Yield app*) — no devices, files only: a saved emission
+  spectrum (400 nm to a cutoff), the detector's response from a `spectral_response_quick.py` run,
+  a typed count rate and absorbed power → the emitted and absorbed photon rates and the quantum yield.
+
+Building another one: [docs/APPS.md](docs/APPS.md).
 
 ## Controls
 
@@ -63,7 +72,11 @@ The spectrometer also has a window of its own, next to (or without) the canvas:
 | `things.py` | the catalog of object types |
 | `world_server.py`, `world_link.py` | the world as its own program, and the link to player windows |
 | `instrument_server.py`, `instruments.py`, `drivers/`, `devices.json` | lab hardware |
+| `gui_kit.py` | what the apps share: the look, the window and its widgets, a plot |
 | `spectrometer_gui.py`, `spectrometer_client.py` | the spectrometer's own window, and its client for scripts |
+| `power_sweep_gui.py`, `power_sweep.py` | the Power Sweep window, and its engine (sweeps, saving) for scripts |
+| `quantum_yield_gui.py`, `quantum_yield.py` | the Quantum Yield window, and its engine (loading, photon rates, the quantum yield) |
+| `devices_sim.json` | pretend versions of the bench's devices, for trying apps (`CANVAS_DEVICES`) |
 | `expressions.py` | the safe equation evaluator (Function objects) |
 | `scripts/`, `calibration/` | calibration procedures and their results |
 | `assets/` | icons (window, taskbar, world) |
@@ -75,5 +88,6 @@ The spectrometer also has a window of its own, next to (or without) the canvas:
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how it works: the panel, inputs / outputs,
   the world server, devices, adding an object type
 - [docs/OBJECTS.md](docs/OBJECTS.md) — what each object type does
+- [docs/APPS.md](docs/APPS.md) — building an app window (like the Spectrometer and Power Sweep)
 - [docs/MULTIPLAYER_STUDY.md](docs/MULTIPLAYER_STUDY.md) — the multiplayer plan (partly built)
 - [docs/archive/](docs/archive/) — plans that are fully built, kept as a record

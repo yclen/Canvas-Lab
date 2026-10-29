@@ -180,7 +180,8 @@ class SimChain:
             raise IOError(f"could not open port {port!r}: already in use")
         _sim_ports_open.add(port)
         self.port = port
-        self.stages = [_SimStage(i, travel) for i, travel in enumerate((50.0, 101.6, 101.6))]
+        # stage 0 is the ND filter on the bench (~100 mm, swept 60-90 mm), 1 and 2 the band's filters
+        self.stages = [_SimStage(i, travel) for i, travel in enumerate((101.6, 101.6, 101.6))]
 
     def stage(self, index):
         if not 0 <= index < len(self.stages):

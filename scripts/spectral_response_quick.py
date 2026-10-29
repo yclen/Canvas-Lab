@@ -25,9 +25,11 @@ zero levels are taken off. This script:
 The mirror is only flipped down once the power is on target, so the PDA45 never
 sees the light while the ND stage is hunting.
 
-Output: experiments/spectral_response_quick/[--folder/]quick_<first>-<last>nm[_name]_<time>
-.csv (one row per wavelength, rewritten after each), .xlsx (data, dark, settings,
-warmup sheets) and .png (response per mW and per photon vs. wavelength).
+Output: each run gets its own folder,
+experiments/spectral_response_quick/[--folder/]quick_<first>-<last>nm[_name]_<time>/,
+holding <the same name>.csv (one row per wavelength, rewritten after each), .xlsx
+(data, dark, settings, warmup sheets) and .png (response per mW and per photon vs.
+wavelength). A Graph lists the run folder as one run, not as a group.
 
 The laser goes off at the end (also on an error or Ctrl+C) unless
 --leave-laser-on; the mirror is put back where it was. --laser "" leaves the
@@ -327,8 +329,8 @@ def main():
     p.add_argument("--settle", type=float, default=0.3, help="s to wait after each move (default 0.3)")
     p.add_argument("--name", default="", help="added to the file name")
     p.add_argument("--folder", default="",
-                   help="subfolder of experiments/spectral_response_quick/ to write to, e.g. \"reflective cap\" "
-                        "(made if it isn't there; default: the folder itself)")
+                   help="subfolder of experiments/spectral_response_quick/ to put the run's folder in, "
+                        "e.g. \"reflective cap\" (made if it isn't there; default: the folder itself)")
     p.add_argument("--stage", default="zaber", help="the ND stage's device name (default zaber)")
     p.add_argument("--meter", default="pm100d", help="the power meter's device name (default pm100d)")
     p.add_argument("--mirror", default="flipper", help="the detection flip mirror's device name")
@@ -410,8 +412,11 @@ def measure(client, args):
         canvas_run.update_folder_file(out_dir, plot=canvas_run.plot_spec(PLOT))
     started = datetime.now()
     label = f"_{args.name}" if args.name else ""
-    base = os.path.join(out_dir, f"quick_{min(wavelengths):g}-{max(wavelengths):g}nm{label}_"
-                                 f"{started:%Y%m%d_%H%M%S}")
+    run_name = f"quick_{min(wavelengths):g}-{max(wavelengths):g}nm{label}_{started:%Y%m%d_%H%M%S}"
+    run_dir = os.path.join(out_dir, run_name)            # the run's own folder, its files named the same
+    os.makedirs(run_dir, exist_ok=True)
+    base = os.path.join(run_dir, run_name)
+    write_csv([], base + ".csv")                         # from the start, so a Graph sees a run, not a group
     settings = {"started": now(), "wavelengths_nm": ", ".join(f"{w:g}" for w in wavelengths),
                 "target_mW": args.target, "tolerance_pct": args.tolerance, "width_nm": args.width,
                 "pda_points": args.points, "pda_gate_s": gate, "power_samples": args.samples,
