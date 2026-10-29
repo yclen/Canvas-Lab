@@ -803,28 +803,39 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   `saves/power_sweep_settings.json`. Scripts: `Sweeper().connect()`, `measure_power(Settings(...))`,
   `measure_counts(settings, power_run)`, `save_run`, `load_run`, `sweep_positions`.
 - **Quantum Yield** (`quantum_yield_gui.py`, its engine `quantum_yield.py`): no devices and no
-  instrument server — it reads files other tools wrote, and numbers typed in. Three tabs, each a
-  plot with its own panel. **Emission spectrum**: Load… (**Ctrl+O**) a spectrum the spectrometer
+  instrument server — it reads files other tools wrote, and numbers typed in. Four tabs, each a
+  picture with its own panel. **Emission spectrum**: Load… (**Ctrl+O**) a spectrum the spectrometer
   saved; *Integrate* **From** (400 nm) **to the cutoff** (typed, the slider, or ← / → by 0.5 nm,
   Shift ×10; empty: the spectrum's start / end) — that part is filled under the curve, and its
   integral (a.u.·nm, trapezoids on the raw spectrum, ends interpolated), range and share of the
   whole are shown; Bin is for viewing only. **Detector response**: Load… a
   `scripts/spectral_response_quick.py` run's `.csv` — its group (the folder, e.g. *PLA cap*), when
   taken, the wavelengths (failed rows, with blanks, left out and counted), the dark rate and power;
-  plotted per photon or per mW, log axis optional. **Measurement**: the quantum yield,
+  plotted per photon or per mW, log axis optional. **Absorption**: the power past a *Blank* and
+  past the *Sample*, at the excitation, give T = sample / blank, the absorbed fraction A = 1 − T and
+  the absorbance (OD); the *Power transmission factor* (91 % unless set; `91`, `91 %` or `0.91`) is
+  the share of the input power that reaches the sphere. The screen shows both powers, and where the
+  input power goes (to the sphere, absorbed, passed on), as bars. **Measurement**: the quantum yield,
   QY = N emitted / N absorbed. N emitted = C · ∫P(λ)λ dλ / ∫P(λ)λ η(λ) dλ over From to the cutoff —
   P the emission (power per nm, any scale), λ making it photon flux (hc cancels), η the response
   per photon (linearly interpolated, held at the nearest measured value past the run's
   wavelengths — a warning says what share of the integrated photons that touches), C the typed
-  *Count rate* minus *Dark* (counts/s; `1.2M`, `850k` accepted). N absorbed = P λ / hc from the
-  typed *Absorbed power* (`2.1 mW`, `350 µW`, `1e-3 W`; a bare number is mW) and *Excitation*
-  wavelength. Shown: the range, the mean response η̄ (= C / N emitted), both photon rates and the
+  *Count rate* minus *Dark* (counts/s; `1.2M`, `850k` accepted). N absorbed = P λ / hc, P the
+  absorbed power = the typed *Input power* (`2.1 mW`, `350 µW`, `1e-3 W`; a bare number is mW) ×
+  the transmission factor × A, at the typed *Excitation* wavelength. Shown: the range, the mean response η̄ (= C / N emitted), both photon rates and the
   QY (also on the header chip). The screen: P·λ and η, each normalized to its peak, the range
-  tinted. The range, bin, typed numbers, display choices and the last files loaded are kept in
+  tinted. **Save** (Name, Notes, **Ctrl+S**) makes a folder per measurement,
+  `experiments/quantum_yield/<date>/qy_<HHMMSS>[_name]/` (`_2`, … if it's there already): a `.csv`
+  — `# key: value` header lines (the input files, the range, every typed number, T, A, OD, the absorbed power, η̄, the share
+  extrapolated, N emitted / absorbed, the QY and %), then `wavelength_nm, emission, photon_flux,
+  eta, integrated` (the spectrum as used; its first two columns load as a spectrum) beside
+  `response_nm, response_per_photon, response_per_mW` (the response as measured) — and copies
+  of the two input files. Numbers not typed yet are saved blank. The range, bin, typed numbers, display choices and the last files loaded are kept in
   `saves/quantum_yield_settings.json` (the files reload at start). `--emission` / `--response`
   load given files. Scripts: `load_emission`, `emission_integral(nm, y, lo, hi)`, `load_response`,
   `emitted_photon_rate(nm, p, response, counts_per_s, lo, hi)`,
-  `absorbed_photon_rate(power_W, wavelength_nm)`.
+  `absorbed_fraction(blank_W, sample_W)`, `absorbed_power(input_W, fraction, transmission=0.91)`,
+  `absorbed_photon_rate(power_W, wavelength_nm)`, `save_measurement(emission, response, values, name, notes)`.
 - **Galvo** (`drivers/galvo_scanner.py`, canvas object *Galvo*): the X/Y scan mirrors on the
   Swabian Pulse Streamer's two analog outputs. Wraps the lab drivers `../hardware drivers/galvo.py`
   (positions, scan patterns, pixel clock) and `pulse_streamer.py` (the box; its `IP_ADDRESS` is

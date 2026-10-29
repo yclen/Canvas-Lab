@@ -8,7 +8,7 @@ No devices: it only reads files other tools wrote (quantum_yield.py says which,
 and how they're read), so it needs neither the bench nor the instrument server.
 Opened from the canvas by the Quantum Yield app object, or on its own.
 
-Three tabs, each a plot on the instrument's screen with its own panel:
+Four tabs, each a picture on the instrument's screen with its own panel:
 EMISSION SPECTRUM
   Spectrum     Load… a spectrum the spectrometer saved (Ctrl+O) / Open folder.
   Integrate    From (400 nm) to the cutoff — shaded on the plot. The cutoff:
@@ -22,17 +22,31 @@ DETECTOR RESPONSE
                the run's group (its folder), when it was taken, its wavelengths
                (rows that failed are left out, and counted).
   Display      the response per photon or per mW; a log axis.
+ABSORPTION
+  Beam power   the power past a Blank and past the Sample, at the excitation
+               ("2.1 mW", "350 µW", "1e-3 W"; a bare number is mW): T, the
+               absorbed fraction A = 1 - T, and the absorbance (OD).
+  To the sphere
+               the Power transmission factor: the share of the input power that
+               reaches the sphere (91 % unless set; "91", "91 %" or "0.91").
+  The screen: the two powers, and where the input power goes, as bars.
 MEASUREMENT
   Detector     Count rate and Dark (counts/s; "1.2M", "850k" work): C measured
                is the difference.
-  Absorbed     Absorbed power ("2.1 mW", "350 µW", "1e-3 W"; a bare number is
-               mW) and the Excitation wavelength: N absorbed = P λ / hc.
+  Absorbed     the Input power (as on Absorption) and the Excitation wavelength:
+               absorbed power = input x transmission factor x A, and
+               N absorbed = that x λ / hc (quantum_yield.py, ABSORPTION).
   Quantum yield
                N emitted = C x ∫P·λ / ∫P·λ·η over From to the cutoff
                (quantum_yield.py, THE MEASUREMENT), the mean response η̄, and
                QY = N emitted / N absorbed (also on the header chip). A warning
                says how much of the integrated emission lies where η wasn't
                measured (it's held at the nearest measured value there).
+  Save         Name and Notes, then Save (Ctrl+S): a folder of its own,
+               experiments/quantum_yield/<date>/qy_<time>[_name]/, with a .csv
+               of every input, number and result plus the emission and response
+               used, and copies of the two input files (quantum_yield.py,
+               SAVING). Open folder: the last save's.
   The screen: the emission as photons (P·λ) and η, each normalized to its
   peak, the range integrated tinted.
 The plots: drag a band / box to zoom, the wheel zooms, right-drag pans,
@@ -55,9 +69,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from gui_kit import (ACCENT, AXIS_TEXT, BODY, CURVE, GOOD, LABEL, PAD, PANEL_BG, PANEL_BORDER, PANEL_W,  # noqa: E402
                      SCREEN, TITLE, WARN, BaseApp, Plot, Series, clip_text, font, format_si, shade)
-from quantum_yield import (EMISSION_FROM_NM, RESPONSE_DIR, RESPONSE_KINDS, QYError,  # noqa: E402
-                           absorbed_photon_rate, emission_integral, emitted_photon_rate, load_emission,
-                           load_response, spectra_dir)
+from quantum_yield import (DATA_DIR, EMISSION_FROM_NM, RESPONSE_DIR, RESPONSE_KINDS,  # noqa: E402
+                           SPHERE_TRANSMISSION, QYError, absorbed_fraction, absorbed_photon_rate, absorbed_power,
+                           emission_integral, emitted_photon_rate, load_emission, load_response,
+                           save_measurement, spectra_dir)
 from spectrometer_client import bin_spectrum  # noqa: E402
 
 ICON = os.path.join(HERE, "assets", "quantum_yield.png")
@@ -65,19 +80,24 @@ SETTINGS_FILE = os.path.join(HERE, "saves", "quantum_yield_settings.json")
 EMISSION_COLOR = CURVE
 RESPONSE_COLOR = (255, 196, 90)
 CUTOFF_COLOR = (255, 236, 160)
+BEAM_COLOR = (170, 140, 255)        # the excitation beam, on the Absorption screen
 
-TABS = [("emission", "Emission spectrum"), ("response", "Detector response"), ("measurement", "Measurement")]
+TABS = [("emission", "Emission spectrum"), ("response", "Detector response"), ("absorption", "Absorption"),
+        ("measurement", "Measurement")]
 BINS = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64]    # the Bin slider's stops (pixels)
 CUTOFF_STEP_NM = 0.5                # ← / →; with Shift, ×10
 LABELS = {"from_nm": "From", "cutoff_nm": "Cutoff", "counts_cps": "Count rate", "dark_cps": "Dark",
-          "abs_power_W": "Absorbed power", "exc_nm": "Excitation"}
+          "blank_W": "Blank", "sample_W": "Sample", "sphere_factor": "Power transmission factor",
+          "in_power_W": "Input power", "exc_nm": "Excitation"}
 RATE_FIELDS = ("counts_cps", "dark_cps")       # count rates, typed: "1.2e6", "1.2M", "850k"
 NM_FIELDS = ("from_nm", "cutoff_nm", "exc_nm")
+POWER_FIELDS = ("blank_W", "sample_W", "in_power_W")
 POWER_UNITS = {"nw": 1e-9, "uw": 1e-6, "µw": 1e-6, "mw": 1e-3, "w": 1.0}    # a bare number is mW
 DEFAULTS = {"tab": "emission", "from_nm": EMISSION_FROM_NM, "cutoff_nm": None, "bin": 1,
             "response_kind": "response_per_photon", "response_log": False,
             "emission_path": "", "response_path": "", "counts_cps": None, "dark_cps": 0.0,
-            "abs_power_W": None, "exc_nm": None}
+            "blank_W": None, "sample_W": None, "sphere_factor": SPHERE_TRANSMISSION,
+            "in_power_W": None, "exc_nm": None}
 
 
 def format_nm(v):
@@ -88,9 +108,12 @@ class App(BaseApp):
     TITLE = "Quantum Yield"
     APP_ID = "Yaakov.QuantumYieldApp"
     ICON = ICON
-    MIN_WINDOW = (900, 720)
+    WINDOW = (1280, 820)
+    MIN_WINDOW = (900, 800)
+    TEXT_FIELDS = ("sample", "notes")
     LABELS = LABELS
-    EDIT_ORDERS = [["from_nm", "cutoff_nm"], ["counts_cps", "dark_cps", "abs_power_W", "exc_nm"]]
+    EDIT_ORDERS = [["from_nm", "cutoff_nm"], ["blank_W", "sample_W", "sphere_factor"],
+                   ["counts_cps", "dark_cps", "in_power_W", "exc_nm", "sample", "notes"]]
 
     def __init__(self, emission=None, response=None, size=None):
         super().__init__(size=size)
@@ -99,6 +122,8 @@ class App(BaseApp):
         self.emission = None            # spectrometer_client.Spectrum, sorted by nm
         self.response = None            # quantum_yield.Response
         self.binned = (None, None)      # (key, (nm, y)): the emission as drawn
+        self.sample, self.notes = "", ""  # the next save's name and notes
+        self.last_saved = None          # the .csv the last Save wrote
         self.plots = {
             "emission": Plot("wavelength (nm)", "intensity (a.u.)",
                              x_fmt=lambda v: f"{v:.1f} nm", y_fmt=lambda v: f"{v:.4g}"),
@@ -125,9 +150,11 @@ class App(BaseApp):
             s["bin"] = 1
         if s["response_kind"] not in RESPONSE_KINDS:
             s["response_kind"] = DEFAULTS["response_kind"]
-        for key in NM_FIELDS + RATE_FIELDS + ("abs_power_W",):
+        for key in NM_FIELDS + RATE_FIELDS + POWER_FIELDS + ("sphere_factor",):
             if not isinstance(s[key], (int, float)) or not math.isfinite(s[key]):
                 s[key] = DEFAULTS[key]
+        if not 0 < s["sphere_factor"] <= 1:
+            s["sphere_factor"] = SPHERE_TRANSMISSION
         return s
 
     def save_settings(self):
@@ -141,7 +168,7 @@ class App(BaseApp):
 
     # --- Fields (gui_kit types them) ------------------------------------------------------
     def field_value(self, key):
-        return self.settings[key]
+        return getattr(self, key) if key in self.TEXT_FIELDS else self.settings[key]
 
     def format_value(self, key, value):
         if key == "cutoff_nm":
@@ -152,22 +179,33 @@ class App(BaseApp):
             return format_nm(value)
         if key in RATE_FIELDS:
             return "—" if value is None else f"{value:,.0f} /s"
-        if key == "abs_power_W":
+        if key in POWER_FIELDS:
             return format_si(value, "W")
+        if key == "sphere_factor":
+            return f"{value * 100:.4g} %"
         return super().format_value(key, value)
 
     def edit_text(self, key, value):
         if key in RATE_FIELDS and value is not None:
             return f"{value:.10g}"
-        if key == "abs_power_W" and value is not None:
+        if key in POWER_FIELDS and value is not None:
             return f"{value * 1e3:.6g} mW"
+        if key == "sphere_factor":
+            return f"{value * 100:.6g} %"
         return super().edit_text(key, value)
 
     def parse_value(self, key, text):
+        if key in self.TEXT_FIELDS:
+            return super().parse_value(key, text)
         t = text.strip().lower().replace(" ", "").replace("μ", "µ")
-        if key in NM_FIELDS + ("abs_power_W",) and t in ("", "none", "all"):
+        if key in NM_FIELDS + POWER_FIELDS and t in ("", "none", "all"):
             return None
-        if key == "abs_power_W":                        # "2.1 mW", "350 µW" / "350uW", "1.2e-3 W"; bare: mW
+        if key == "sphere_factor":                      # "91", "91%", "0.91": a percentage, or a fraction up to 1
+            if t in ("", "none"):
+                return SPHERE_TRANSMISSION
+            v = super().parse_value(key, t.removesuffix("%"))
+            return v / 100 if t.endswith("%") or v > 1 else v
+        if key in POWER_FIELDS:                         # "2.1 mW", "350 µW" / "350uW", "1.2e-3 W"; bare: mW
             for unit in sorted(POWER_UNITS, key=len, reverse=True):
                 if t.endswith(unit):
                     return super().parse_value(key, t[:-len(unit)]) * POWER_UNITS[unit]
@@ -184,11 +222,17 @@ class App(BaseApp):
         return super().parse_value(key, t)
 
     def apply_value(self, key, value):
+        if key in self.TEXT_FIELDS:
+            setattr(self, key, value)
+            return
         if key == "cutoff_nm":
             self.set_cutoff(value)
             return
-        if value is not None and key in RATE_FIELDS + ("abs_power_W",) and value < 0:
+        if value is not None and key in RATE_FIELDS + POWER_FIELDS and value < 0:
             self.say(f"{LABELS[key]}: can't be negative", WARN)
+            return
+        if key == "sphere_factor" and not 0 < value <= 1:
+            self.say(f"Power transmission factor: {value:.4g} isn't between 0 and 100 %", WARN)
             return
         if value is not None and key == "exc_nm" and not 200 <= value <= 2000:
             self.say(f"Excitation: {value:g} nm is outside 200–2000 nm", WARN)
@@ -253,6 +297,30 @@ class App(BaseApp):
         c = self.settings["counts_cps"]
         return None if c is None else c - (self.settings["dark_cps"] or 0.0)
 
+    def absorption(self):
+        """({"T", "A", "OD"}, "") from the Blank and Sample powers, or (None, why not)."""
+        blank, sample = self.settings["blank_W"], self.settings["sample_W"]
+        if blank is None or sample is None:
+            return None, "type the power past the blank and past the sample"
+        try:
+            a = absorbed_fraction(blank, sample)
+        except QYError as e:
+            return None, str(e)
+        return {"T": 1 - a, "A": a, "OD": -math.log10(1 - a) if a < 1 else math.inf}, ""
+
+    def absorbed_W(self):
+        """The absorbed power: input x transmission factor x A, or None until all three are known."""
+        ab, _ = self.absorption()
+        p = self.settings["in_power_W"]
+        return None if ab is None or p is None else absorbed_power(p, ab["A"], self.settings["sphere_factor"])
+
+    def absorbed_missing(self):
+        """What N absorbed still needs, in words, or ""."""
+        if self.absorption()[0] is None:
+            return "the blank and sample powers (Absorption)"
+        return " and ".join(n for n, v in (("the input power", self.settings["in_power_W"]),
+                                           ("the excitation", self.settings["exc_nm"])) if v is None)
+
     def measurement(self):
         """(emitted_photon_rate's dict plus "absorbed" and "qy" — each None until what it
         needs is typed — or None, why not)."""
@@ -268,7 +336,8 @@ class App(BaseApp):
             return None, str(e)
         if net is None:
             m["rate"] = None
-        power, exc = self.settings["abs_power_W"], self.settings["exc_nm"]
+        power, exc = self.absorbed_W(), self.settings["exc_nm"]
+        m["absorbed_power"] = power
         m["absorbed"] = absorbed_photon_rate(power, exc) if power is not None and exc is not None else None
         m["qy"] = m["rate"] / m["absorbed"] if m["rate"] is not None and m["absorbed"] else None
         return m, ""
@@ -339,6 +408,12 @@ class App(BaseApp):
             self.response.path if kind == "response" and self.response else None
         if shown and os.path.isdir(os.path.dirname(shown)):
             return os.path.dirname(shown)
+        if kind == "measurement":
+            if self.last_saved and os.path.isdir(os.path.dirname(self.last_saved)):
+                return os.path.dirname(self.last_saved)
+            if make:
+                os.makedirs(DATA_DIR, exist_ok=True)
+            return DATA_DIR
         base = spectra_dir() if kind == "emission" else RESPONSE_DIR
         today = os.path.join(base, f"{date.today():%Y-%m-%d}")
         if kind == "emission" and os.path.isdir(today):
@@ -346,6 +421,40 @@ class App(BaseApp):
         if make:
             os.makedirs(base, exist_ok=True)
         return base
+
+    def save(self):
+        """Save the measurement: inputs, numbers, results (quantum_yield.py, SAVING)."""
+        m, why = self.measurement()
+        if m is None:
+            self.say(f"nothing to save yet — {why}", WARN)
+            return
+        lo, hi = self.integrated_range()
+        net = self.net_counts()
+        ab, _ = self.absorption()
+        values = {
+            "lo_nm": lo, "hi_nm": hi, "from_nm": self.settings["from_nm"], "cutoff_nm": self.settings["cutoff_nm"],
+            "emission_integral": emission_integral(self.emission.nm, self.emission.y, lo, hi),
+            "count_rate_cps": self.settings["counts_cps"], "dark_rate_cps": self.settings["dark_cps"],
+            "C_measured_cps": net,
+            "blank_power_W": self.settings["blank_W"], "sample_power_W": self.settings["sample_W"],
+            "transmittance": ab and ab["T"], "absorbed_fraction": ab and ab["A"], "absorbance_OD": ab and ab["OD"],
+            "power_transmission_factor": self.settings["sphere_factor"],
+            "input_power_W": self.settings["in_power_W"], "absorbed_power_W": m["absorbed_power"],
+            "excitation_nm": self.settings["exc_nm"],
+            "eta_mean": m["eta"], "eta_extrapolated_share": m["extrapolated"],
+            "N_emitted_per_s": m["rate"], "N_absorbed_per_s": m["absorbed"],
+            "quantum_yield": m["qy"], "quantum_yield_percent": None if m["qy"] is None else m["qy"] * 100,
+        }
+        try:
+            path = save_measurement(self.emission, self.response, values, self.sample, self.notes)
+        except OSError as e:
+            self.say(f"couldn't save: {e}", WARN)
+            return
+        self.last_saved = path
+        missing = [k for k, v in (("count rate", m["rate"]), ("absorbed photons", m["absorbed"])) if v is None]
+        self.say(f"saved {os.path.basename(os.path.dirname(path))}/"
+                 + (f"  (no {' or '.join(missing)} yet: left blank)" if missing else ""),
+                 WARN if missing else GOOD)
 
     def open_folder(self, kind):
         try:
@@ -355,12 +464,16 @@ class App(BaseApp):
 
     # --- Events -----------------------------------------------------------------------------
     def on_event(self, event):
-        self.plots[self.tab].handle(event, self.mouse)
+        if self.tab in self.plots:
+            self.plots[self.tab].handle(event, self.mouse)
 
     def on_key(self, event):
         if event.mod & pygame.KMOD_CTRL:
             if event.key == pygame.K_o and self.tab in ("emission", "response"):
                 self.choose_file(self.tab)
+            elif event.key == pygame.K_s:
+                self.commit_edit()
+                self.save()
             return
         if self.tab == "emission" and self.emission is not None and event.key in (pygame.K_LEFT, pygame.K_RIGHT):
             step = CUTOFF_STEP_NM * (10 if event.mod & pygame.KMOD_SHIFT else 1)
@@ -395,9 +508,9 @@ class App(BaseApp):
         title = ts.get_rect(midleft=(body.x + PAD, cy))
         surface.blit(ts, title)
         tabs_x = title.right + 24
-        tabs_w = min(560, body.right - PAD - tabs_x - 170)
-        if tabs_w > 300:
-            self.tabs(surface, tabs_x, cy - 18, tabs_w, TABS, self.tab, self.set_tab, height=36, size=16)
+        tabs_w = min(640, body.right - PAD - tabs_x - 150)
+        if tabs_w > 400:
+            self.tabs(surface, tabs_x, cy - 18, tabs_w, TABS, self.tab, self.set_tab, height=36, size=15)
         self.draw_chip(surface, tabs_x + max(tabs_w, 0) + 16, cy, body.right - PAD)
 
         screen = pygame.Rect(body.x + 12, body.y + header_h + 8, body.width - 24, body.height - header_h - 20)
@@ -407,6 +520,7 @@ class App(BaseApp):
         surface.set_clip(screen)
         try:
             {"emission": self.draw_emission_screen, "response": self.draw_response_screen,
+             "absorption": self.draw_absorption_screen,
              "measurement": self.draw_measurement_screen}[self.tab](surface, screen)
         finally:
             surface.set_clip(clip)
@@ -421,6 +535,9 @@ class App(BaseApp):
                 else ("NO SPECTRUM", LABEL)
         if self.tab == "response":
             return (f"FILE  {self.response.name}", ACCENT) if self.response else ("NO RESPONSE", LABEL)
+        if self.tab == "absorption":
+            ab, _ = self.absorption()
+            return (f"ABSORBS  {ab['A']:.2%}", GOOD) if ab else ("NO POWERS", LABEL)
         m, _ = self.measurement()
         if m is not None and m["qy"] is not None:
             return f"QY  {m['qy']:.4g}", GOOD
@@ -497,6 +614,53 @@ class App(BaseApp):
         plot.draw(surface, screen, self.response_series(), self.plot_mouse(),
                   "load a spectral_response_quick run (Ctrl+O)")
 
+    def draw_absorption_screen(self, surface, screen):
+        """The beam as bars: the powers measured past the blank and the sample, and
+        where the input power goes — to the sphere, then absorbed or passed on."""
+        ab, why = self.absorption()
+        f, p_in = self.settings["sphere_factor"], self.settings["in_power_W"]
+        blank, sample = self.settings["blank_W"], self.settings["sample_W"]
+        x, y = screen.x + 36, screen.y + 28
+        label_w, text_w = 230, 210
+        bar_w = max(screen.width - 72 - label_w - text_w, 60)
+
+        def heading(text, y):
+            surface.blit(font(15, bold=True).render(text, True, AXIS_TEXT), (x, y))
+            return y + 34
+
+        def bar(label, share, power, color, y):
+            surface.blit(font(16).render(label, True, LABEL), (x, y + 4))
+            track = pygame.Rect(x + label_w, y, bar_w, 28)
+            pygame.draw.rect(surface, shade(SCREEN, 1.6), track, border_radius=5)
+            if share is not None:
+                fill = track.copy()
+                fill.width = max(round(bar_w * min(max(share, 0.0), 1.0)), 2)
+                pygame.draw.rect(surface, shade(color, 0.75), fill, border_radius=5)
+                pygame.draw.rect(surface, color, fill, width=1, border_radius=5)
+            text = "—" if share is None else f"{share:.2%}"
+            if power is not None:
+                text += f"   {format_si(power, 'W')}"
+            surface.blit(font(16, bold=True).render(text, True, TITLE if share is not None else LABEL),
+                         (track.right + 14, y + 4))
+            return y + 42
+
+        y = heading("MEASURED  —  the power past the blank, and past the sample", y)
+        y = bar("Past the blank", 1.0 if blank is not None else None, blank, BEAM_COLOR, y)
+        y = bar("Past the sample", ab and ab["T"], sample, BEAM_COLOR, y)
+        if ab is None:
+            surface.blit(font(15).render(why, True, WARN if blank is not None and sample is not None else LABEL),
+                         (x + label_w, y))
+            y += 30
+        y += 26
+        y = heading("WHERE THE INPUT POWER GOES" + ("" if p_in is not None
+                                                   else "  —  shares of it (type it on Measurement)"), y)
+        watts = (lambda share: None) if p_in is None else (lambda share: None if share is None else p_in * share)
+        y = bar("Input power", 1.0, p_in, BEAM_COLOR, y)
+        y = bar("Reaches the sphere", f, watts(f), BEAM_COLOR, y)
+        absorbed = ab and f * ab["A"]
+        y = bar("Absorbed by the sample", absorbed, watts(absorbed), GOOD, y)
+        bar("Passes the sample", ab and f * ab["T"], watts(ab and f * ab["T"]), RESPONSE_COLOR, y)
+
     def draw_measurement_screen(self, surface, screen):
         """The emission as photon flux (P·λ) and the response per photon, each
         normalized to its peak; the band both integrals run over, tinted."""
@@ -539,6 +703,7 @@ class App(BaseApp):
         x, w = panel.x + PAD, panel.width - 2 * PAD
         y = panel.y + 18
         {"emission": self.draw_emission_panel, "response": self.draw_response_panel,
+         "absorption": self.draw_absorption_panel,
          "measurement": self.draw_measurement_panel}[self.tab](surface, x, y, w)
 
     def file_buttons(self, surface, kind, x, y, w):
@@ -638,6 +803,36 @@ class App(BaseApp):
             y = self.text_row(surface, "Dark rate", "—", x, y, w, color=LABEL)
         self.hint(surface, x, y)
 
+    def draw_absorption_panel(self, surface, x, y, w):
+        y = self.section(surface, "BEAM POWER (AT THE EXCITATION)", x, y, w)
+        y = self.field_row(surface, "blank_W", "Blank", x, y, w)
+        y = self.field_row(surface, "sample_W", "Sample", x, y, w)
+        y += 10
+
+        y = self.section(surface, "ABSORPTION", x, y, w)
+        ab, why = self.absorption()
+        if ab is not None:
+            y = self.text_row(surface, "Transmitted  T", f"{ab['T']:.2%}", x, y, w)
+            y = self.text_row(surface, "Absorbed  A = 1 - T", f"{ab['A']:.2%}", x, y, w, color=GOOD)
+            y = self.text_row(surface, "Absorbance (OD)", f"{ab['OD']:.4g}" if math.isfinite(ab["OD"]) else "∞",
+                              x, y, w)
+        else:
+            f = font(14)
+            for line in self.wrap(why, f, w):
+                surface.blit(f.render(line, True, WARN if self.settings["blank_W"] is not None
+                                      and self.settings["sample_W"] is not None else LABEL), (x, y + 6))
+                y += 20
+            y += 3 * 31 - 20 * len(self.wrap(why, f, w))
+        y += 10
+
+        y = self.section(surface, "TO THE SPHERE", x, y, w)
+        y = self.field_row(surface, "sphere_factor", "Power transmission factor", x, y, w)
+        f = font(14)
+        for line in self.wrap("the share of the input power that reaches the sphere: "
+                              "absorbed power = input × this × A", f, w):
+            surface.blit(f.render(line, True, AXIS_TEXT), (x, y + 6))
+            y += 20
+
     def draw_measurement_panel(self, surface, x, y, w):
         y = self.section(surface, "INPUTS", x, y, w)
         if self.emission is not None:
@@ -661,12 +856,18 @@ class App(BaseApp):
         y += 10
 
         y = self.section(surface, "ABSORBED", x, y, w)
-        y = self.field_row(surface, "abs_power_W", "Absorbed power", x, y, w)
+        y = self.field_row(surface, "in_power_W", "Input power", x, y, w)
         y = self.field_row(surface, "exc_nm", "Excitation", x, y, w)
         m, why = self.measurement()
+        p_abs = self.absorbed_W()
+        ab, _ = self.absorption()
+        y = self.text_row(surface, "Absorbed power", "set the powers on Absorption" if ab is None
+                          else "—" if p_abs is None else
+                          f"{format_si(p_abs, 'W')}  ({self.settings['sphere_factor']:.0%} × {ab['A']:.1%})",
+                          x, y, w, color=TITLE if p_abs is not None else LABEL)
         absorbed = m["absorbed"] if m else None
-        if absorbed is None and self.settings["abs_power_W"] is not None and self.settings["exc_nm"] is not None:
-            absorbed = absorbed_photon_rate(self.settings["abs_power_W"], self.settings["exc_nm"])
+        if absorbed is None and p_abs is not None and self.settings["exc_nm"] is not None:
+            absorbed = absorbed_photon_rate(p_abs, self.settings["exc_nm"])
         y = self.text_row(surface, "N absorbed", "—" if absorbed is None else f"{absorbed:.4g} photons/s",
                           x, y, w, color=TITLE if absorbed is not None else LABEL)
         y += 10
@@ -677,6 +878,7 @@ class App(BaseApp):
             for line in self.wrap(why, f, w):
                 surface.blit(f.render(line, True, WARN if self.emission and self.response else LABEL), (x, y + 6))
                 y += 20
+            self.draw_save(surface, x, y + 16, w, False)
             return
         y = self.text_row(surface, "Mean η̄", f"{m['eta']:.4g} counts/photon", x, y, w)
         y = self.text_row(surface, "N emitted", "type the count rate" if m["rate"] is None
@@ -689,8 +891,8 @@ class App(BaseApp):
             y += 40
             y = self.text_row(surface, "As a percentage", f"{m['qy'] * 100:.4g} %", x, y, w, color=GOOD)
         else:
-            missing = "the count rate" if m["rate"] is None else "the absorbed power and excitation"
-            y = self.text_row(surface, "QY", f"type {missing}", x, y, w, color=LABEL)
+            missing = "the count rate" if m["rate"] is None else self.absorbed_missing()
+            y = self.text_row(surface, "QY", f"needs {missing}", x, y, w, color=LABEL)
         if m["extrapolated"] > 0.005:
             rr = self.response
             text = (f"{m['extrapolated']:.0%} of the integrated photons are outside the response's "
@@ -698,6 +900,17 @@ class App(BaseApp):
             for line in self.wrap(text, f, w):
                 surface.blit(f.render(line, True, WARN), (x, y + 6))
                 y += 20
+        self.draw_save(surface, x, y + 16, w, True)
+
+    def draw_save(self, surface, x, y, w, can_save):
+        y = self.section(surface, "SAVE", x, y, w)
+        y = self.text_field_row(surface, "sample", "Name", "measurement", x, y, w)
+        y = self.text_field_row(surface, "notes", "Notes", "—", x, y, w)
+        save_w = (w - 10) * 2 // 3
+        self.button(surface, pygame.Rect(x, y + 4, save_w, 36), "Save   Ctrl+S", self.save, style="go",
+                    enabled=can_save)
+        self.button(surface, pygame.Rect(x + save_w + 10, y + 4, w - save_w - 10, 36), "Open folder",
+                    lambda: self.open_folder("measurement"), size=15)
 
     @staticmethod
     def wrap(text, f, width):

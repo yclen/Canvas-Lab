@@ -1,14 +1,15 @@
 """quantum_yield.py — a quantum yield from files: an emission spectrum, the detector's
-spectral response, and numbers typed in (the count rate, the absorbed power). The
+spectral response, and numbers typed in (the count rate, the beam's power). The
 engine of the Quantum Yield window (quantum_yield_gui.py), and usable from scripts:
 
-    from quantum_yield import (absorbed_photon_rate, emitted_photon_rate, load_emission,
-                               load_response)
+    from quantum_yield import (absorbed_fraction, absorbed_photon_rate, absorbed_power,
+                               emitted_photon_rate, load_emission, load_response)
 
     em = load_emission("experiments/spectra/2026-10-28/spectrum_001.csv")
     r = load_response("experiments/spectral_response_quick/PLA cap/quick_450-700nm_….csv")
     n_em = emitted_photon_rate(em.nm, em.y, r, counts_per_s=1.18e6, lo=400, hi=520)["rate"]
-    n_abs = absorbed_photon_rate(power_W=2e-3, wavelength_nm=405)
+    a = absorbed_fraction(blank_W=2.0e-3, sample_W=1.4e-3)          # 30 % absorbed
+    n_abs = absorbed_photon_rate(absorbed_power(input_W=5e-3, fraction=a), wavelength_nm=405)
     qy = n_em / n_abs
 
 Nothing here talks to a device: the inputs are files other tools wrote, and numbers.
@@ -42,19 +43,43 @@ is held at the nearest measured value; `extrapolated` says what share of the
 integrated photons that applies to. The raw spectrum is used, on its own
 wavelengths.
 
-The absorbed photon rate is the absorbed power over one photon's energy at the
-excitation wavelength:
+ABSORPTION — the share of the beam the sample absorbs, from the power past a
+blank and past the sample, at the excitation wavelength:
+
+    T = P_sample / P_blank,   A = 1 - T   (absorbance, OD: -log10 T)
+
+The beam's power is measured before the sphere (the input power); only a share
+of it reaches the sphere — the power transmission factor, SPHERE_TRANSMISSION
+(91 %) unless set — so the absorbed power is
+
+    P_absorbed = P_input * transmission factor * A
+
+and the absorbed photon rate that over one photon's energy at the excitation
+wavelength:
 
     N_absorbed = P_absorbed * λ_exc / (h c)
 
 and the quantum yield is N_emitted / N_absorbed.
+
+SAVING (save_measurement) — each measurement gets its own folder,
+experiments/quantum_yield/<YYYY-MM-DD>/qy_<HHMMSS>[_name]/, holding
+<the same name>.csv and copies of the two input files as they were. The .csv:
+"# key: value" header lines (the input files, the range, every number typed,
+every result), then the emission as used — wavelength_nm, emission (its first
+two columns, so it loads as a spectrum too), photon_flux (P·λ), eta (η at that
+wavelength, as used), integrated (1 inside From–cutoff) — and beside it the
+response as measured: response_nm, response_per_photon, response_per_mW
+(shorter: its rows past the end are blank).
 """
 
 import csv
 import math
 import os
+import re
+import shutil
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import numpy as np
 
@@ -64,6 +89,8 @@ from spectrometer_client import SpectrometerError, integrate, load_spectrum, spe
 
 RESPONSE_DIR = os.path.join(HERE, "experiments", "spectral_response_quick")
 EMISSION_FROM_NM = 400.0            # where the integrated part starts, by default
+DATA_DIR = os.path.join(HERE, "experiments", "quantum_yield")
+SPHERE_TRANSMISSION = 0.91          # the share of the input power that reaches the sphere, by default
 RESPONSE_KINDS = {                  # what a response can be plotted as: column -> (label, unit)
     "response_per_photon": ("response per photon", "counts/photon"),
     "response_per_mW": ("response per mW", "counts/s per mW"),
@@ -84,7 +111,7 @@ def load_emission(path):
         raise QYError(str(e)) from None
     order = np.argsort(s.nm)
     s.nm, s.y = s.nm[order], s.y[order]
-    s.readings["path"] = path
+    s.readings["path"] = os.path.abspath(path)
     return s
 
 
@@ -161,7 +188,7 @@ def load_response(path):
     columns = {k: np.array([_number(r.get(k)) for r in rows]) for k in fields_in if k not in ("time", "note")}
     columns["time_text"] = [r.get("time", "") for r in rows]
     columns["note_text"] = [r.get("note", "") for r in rows]
-    return Response(path, columns, skipped)
+    return Response(os.path.abspath(path), columns, skipped)
 
 
 # ---- The measurement --------------------------------------------------------------------------
@@ -197,9 +224,83 @@ def emitted_photon_rate(nm, p, response, counts_per_s, lo=None, hi=None):
             "extrapolated": min(1.0, max(0.0, 1.0 - measured / photons))}
 
 
+def absorbed_fraction(blank_W, sample_W):
+    """A (0-1): the share of the beam the sample absorbs, from the power past a blank
+    and past the sample (see ABSORPTION); raises QYError when that can't be one."""
+    if blank_W is None or not blank_W > 0:
+        raise QYError("the blank's power must be above zero")
+    if sample_W is None or sample_W < 0:
+        raise QYError("the sample's power can't be negative")
+    if sample_W > blank_W:
+        raise QYError("more power past the sample than past the blank")
+    return 1.0 - sample_W / blank_W
+
+
+def absorbed_power(input_W, fraction, transmission=SPHERE_TRANSMISSION):
+    """P_absorbed (W): the input power, times the share that reaches the sphere, times A."""
+    return input_W * transmission * fraction
+
+
 def absorbed_photon_rate(power_W, wavelength_nm):
     """N_absorbed (photons/s): the absorbed power over h c / λ at the excitation wavelength."""
     return power_W * wavelength_nm * 1e-9 / (H * C)
+
+
+# ---- Saving -------------------------------------------------------------------------------------
+def _cell(v):
+    if v is None or (isinstance(v, float) and not math.isfinite(v)):
+        return ""
+    return repr(float(v)) if isinstance(v, (float, np.floating)) else str(v)
+
+
+def save_measurement(emission, response, values, name="", notes="", folder=None, when=None):
+    """Write a measurement (see SAVING) and copy its inputs beside it; returns the
+    .csv's path. emission: a Spectrum (readings["path"] its file); values: the
+    header's {key: number or text}, in order — lo_nm / hi_nm (the range integrated)
+    are used for the columns too."""
+    when = when or datetime.now()
+    safe = re.sub(r'[<>:"/\\|?*\s]+', "_", name.strip()).strip("_")
+    run = f"qy_{when:%H%M%S}" + (f"_{safe}" if safe else "")
+    parent = folder or os.path.join(DATA_DIR, f"{when:%Y-%m-%d}")
+    run_dir, n = os.path.join(parent, run), 1
+    while os.path.exists(run_dir):                      # saved twice within the second: never overwrite
+        n += 1
+        run_dir = os.path.join(parent, f"{run}_{n}")
+    run = os.path.basename(run_dir)
+    os.makedirs(run_dir)
+    path = os.path.join(run_dir, run + ".csv")
+
+    nm, p = np.asarray(emission.nm, float), np.asarray(emission.y, float)
+    eta_col = response.column("response_per_photon")
+    ok = np.isfinite(eta_col)
+    eta = np.interp(nm, response.nm[ok], eta_col[ok]) if ok.sum() >= 2 else np.full(len(nm), np.nan)
+    lo, hi = values.get("lo_nm"), values.get("hi_nm")
+    inside = (nm >= (nm[0] if lo is None else lo)) & (nm <= (nm[-1] if hi is None else hi))
+    r_cols = [response.nm] + [response.columns.get(k, np.full(len(response), np.nan))
+                              for k in ("response_per_photon", "response_per_mW")]
+
+    header = {"app": "Quantum Yield (quantum_yield_gui.py)", "saved": f"{when:%Y-%m-%d %H:%M:%S}",
+              "name": name, "notes": notes,
+              "emission_file": emission.readings.get("path", ""), "emission_taken": emission.readings.get("time", ""),
+              "response_file": response.path, "response_group": response.group}
+    header.update(values)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        for key, value in header.items():
+            f.write(f"# {key}: {_cell(value)}\n")
+        w = csv.writer(f)
+        w.writerow(["wavelength_nm", "emission", "photon_flux", "eta", "integrated",
+                    "response_nm", "response_per_photon", "response_per_mW"])
+        for i in range(max(len(nm), len(response))):
+            row = ([_cell(nm[i]), _cell(p[i]), _cell(p[i] * nm[i]), _cell(eta[i]), int(inside[i])]
+                   if i < len(nm) else [""] * 5)
+            row += [_cell(c[i]) for c in r_cols] if i < len(response) else [""] * 3
+            w.writerow(row)
+    for src in (emission.readings.get("path"), response.path):         # the inputs, as they were
+        if src and os.path.exists(src):
+            dest = os.path.join(run_dir, os.path.basename(src))
+            if not os.path.exists(dest):
+                shutil.copy2(src, dest)
+    return path
 
 
 if __name__ == "__main__":

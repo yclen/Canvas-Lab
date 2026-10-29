@@ -44,7 +44,8 @@ same instrument server (place the app's object on the canvas: its ▶ opens the 
   hardware (its own server, `devices_sim.json`), so nothing on the bench moves.
 - `python quantum_yield_gui.py` (*Quantum Yield app*) — no devices, files only: a saved emission
   spectrum (400 nm to a cutoff), the detector's response from a `spectral_response_quick.py` run,
-  a typed count rate and absorbed power → the emitted and absorbed photon rates and the quantum yield.
+  the sample's absorption (power past a blank and past the sample; 91 % of the input reaching the
+  sphere), a typed count rate and input power → the emitted and absorbed photon rates and the quantum yield.
 
 Building another one: [docs/APPS.md](docs/APPS.md).
 
