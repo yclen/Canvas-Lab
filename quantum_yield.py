@@ -70,6 +70,20 @@ two columns, so it loads as a spectrum too), photon_flux (P·λ), eta (η at tha
 wavelength, as used), integrated (1 inside From–cutoff) — and beside it the
 response as measured: response_nm, response_per_photon, response_per_mW
 (shorter: its rows past the end are blank).
+
+THE SWEEP — quantum yield vs power: a Power Sweep counts run (power_sweep.py:
+the ND stage stepped through positions, the PM100D's power at each, then the
+PDA45's count rate, dark subtracted, at the same positions) turned point by
+point into a yield (qy_sweep). Each point's power is the input power; with the
+absorption, the transmission factor and the excitation it gives N_absorbed,
+and its count rate over η̄ (the emission's, from THE MEASUREMENT) gives
+N_emitted. The same A, η̄ and spectrum shape are assumed at every power.
+save_sweep writes experiments/quantum_yield/<date>/qysweep_<HHMMSS>[_name]/:
+<the same name>.csv ("# key: value" header lines, then one row per point:
+index, target_mm, position_mm, input_power_W, absorbed_power_W, count_rate,
+count_rate_std, N_absorbed_per_s, N_emitted_per_s, quantum_yield,
+quantum_yield_std, quantum_yield_percent) and copies of the emission, the
+response, and the Power Sweep power and counts files.
 """
 
 import csv
@@ -246,11 +260,51 @@ def absorbed_photon_rate(power_W, wavelength_nm):
     return power_W * wavelength_nm * 1e-9 / (H * C)
 
 
+def qy_sweep(power_W, counts_per_s, eta, fraction, wavelength_nm, transmission=SPHERE_TRANSMISSION,
+             counts_std=None):
+    """Quantum yield at each point of a power sweep (see THE SWEEP): arrays of the
+    input power (W) and net count rate, η̄ (counts/photon, emitted_photon_rate's
+    "eta"), A and the excitation. Returns {"absorbed_power", "absorbed", "emitted",
+    "qy", "qy_std"} (arrays; qy_std from counts_std, the count rate's spread)."""
+    p = np.asarray(power_W, float)
+    c = np.asarray(counts_per_s, float)
+    p_abs = absorbed_power(p, fraction, transmission)
+    n_abs = absorbed_photon_rate(p_abs, wavelength_nm)
+    n_em = c / eta
+    std = np.asarray(counts_std, float) if counts_std is not None else np.full(len(p), np.nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        qy = np.where(n_abs > 0, n_em / n_abs, np.nan)
+        qy_std = np.where(n_abs > 0, std / eta / n_abs, np.nan)
+    return {"absorbed_power": p_abs, "absorbed": n_abs, "emitted": n_em, "qy": qy, "qy_std": qy_std}
+
+
 # ---- Saving -------------------------------------------------------------------------------------
 def _cell(v):
     if v is None or (isinstance(v, float) and not math.isfinite(v)):
         return ""
     return repr(float(v)) if isinstance(v, (float, np.floating)) else str(v)
+
+
+def _new_save(when, prefix, name, folder=None):
+    """A new folder, <folder or DATA_DIR/date>/<prefix>_<HHMMSS>[_name][_n]/; returns
+    the path of the .csv to write in it (named as the folder)."""
+    safe = re.sub(r'[<>:"/\\|?*\s]+', "_", name.strip()).strip("_")
+    run = f"{prefix}_{when:%H%M%S}" + (f"_{safe}" if safe else "")
+    parent = folder or os.path.join(DATA_DIR, f"{when:%Y-%m-%d}")
+    run_dir, n = os.path.join(parent, run), 1
+    while os.path.exists(run_dir):                      # saved twice within the second: never overwrite
+        n += 1
+        run_dir = os.path.join(parent, f"{run}_{n}")
+    os.makedirs(run_dir)
+    return os.path.join(run_dir, os.path.basename(run_dir) + ".csv")
+
+
+def _copy_inputs(run_dir, paths):
+    for src in paths:                                   # the inputs, as they were
+        if src and os.path.exists(src):
+            dest = os.path.join(run_dir, os.path.basename(src))
+            if not os.path.exists(dest):
+                shutil.copy2(src, dest)
 
 
 def save_measurement(emission, response, values, name="", notes="", folder=None, when=None):
@@ -259,16 +313,8 @@ def save_measurement(emission, response, values, name="", notes="", folder=None,
     header's {key: number or text}, in order — lo_nm / hi_nm (the range integrated)
     are used for the columns too."""
     when = when or datetime.now()
-    safe = re.sub(r'[<>:"/\\|?*\s]+', "_", name.strip()).strip("_")
-    run = f"qy_{when:%H%M%S}" + (f"_{safe}" if safe else "")
-    parent = folder or os.path.join(DATA_DIR, f"{when:%Y-%m-%d}")
-    run_dir, n = os.path.join(parent, run), 1
-    while os.path.exists(run_dir):                      # saved twice within the second: never overwrite
-        n += 1
-        run_dir = os.path.join(parent, f"{run}_{n}")
-    run = os.path.basename(run_dir)
-    os.makedirs(run_dir)
-    path = os.path.join(run_dir, run + ".csv")
+    path = _new_save(when, "qy", name, folder)
+    run_dir = os.path.dirname(path)
 
     nm, p = np.asarray(emission.nm, float), np.asarray(emission.y, float)
     eta_col = response.column("response_per_photon")
@@ -295,11 +341,45 @@ def save_measurement(emission, response, values, name="", notes="", folder=None,
                    if i < len(nm) else [""] * 5)
             row += [_cell(c[i]) for c in r_cols] if i < len(response) else [""] * 3
             w.writerow(row)
-    for src in (emission.readings.get("path"), response.path):         # the inputs, as they were
-        if src and os.path.exists(src):
-            dest = os.path.join(run_dir, os.path.basename(src))
-            if not os.path.exists(dest):
-                shutil.copy2(src, dest)
+    _copy_inputs(run_dir, (emission.readings.get("path"), response.path))
+    return path
+
+
+SWEEP_COLUMNS = ["index", "target_mm", "position_mm", "input_power_W", "absorbed_power_W", "count_rate",
+                 "count_rate_std", "N_absorbed_per_s", "N_emitted_per_s", "quantum_yield", "quantum_yield_std",
+                 "quantum_yield_percent"]
+
+
+def save_sweep(counts_run, curve, emission, response, values, name="", notes="", folder=None, when=None):
+    """Write a QY-vs-power sweep (see THE SWEEP) and copy its inputs beside it;
+    returns the .csv's path. counts_run: a power_sweep Run (kind "counts"; its
+    file and its power run's, if saved, are copied); curve: qy_sweep's dict for
+    its points; values: more header {key: number or text}, in order."""
+    when = when or datetime.now()
+    path = _new_save(when, "qysweep", name, folder)
+    ref = counts_run.reference
+    header = {"app": "Quantum Yield (quantum_yield_gui.py), Sweep", "saved": f"{when:%Y-%m-%d %H:%M:%S}",
+              "name": name, "notes": notes,
+              "emission_file": emission.readings.get("path", ""), "response_file": response.path,
+              "response_group": response.group, "counts_file": os.path.abspath(counts_run.path) if counts_run.path else "",
+              "power_file": os.path.abspath(ref.path) if ref is not None and ref.path else "",
+              "sweep_started": counts_run.meta.get("started", ""), "laser": counts_run.meta.get("laser", ""),
+              "dark_count_rate": counts_run.meta.get("dark_count_rate")}
+    header.update(values)
+    rows = list(counts_run.rows)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        for key, value in header.items():
+            f.write(f"# {key}: {_cell(value)}\n")
+        w = csv.writer(f)
+        w.writerow(SWEEP_COLUMNS)
+        for i, row in enumerate(rows):
+            qy = curve["qy"][i]
+            w.writerow([_cell(row.get("index")), _cell(row.get("target_mm")), _cell(row.get("position_mm")),
+                        _cell(row.get("power_W")), _cell(curve["absorbed_power"][i]), _cell(row.get("count_rate")),
+                        _cell(row.get("count_rate_std")), _cell(curve["absorbed"][i]), _cell(curve["emitted"][i]),
+                        _cell(qy), _cell(curve["qy_std"][i]), _cell(qy * 100)])
+    _copy_inputs(os.path.dirname(path), (emission.readings.get("path"), response.path, counts_run.path,
+                                         ref.path if ref is not None else None))
     return path
 
 

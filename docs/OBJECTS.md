@@ -802,9 +802,10 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   power run is what the next counts sweep follows. Settings are kept in
   `saves/power_sweep_settings.json`. Scripts: `Sweeper().connect()`, `measure_power(Settings(...))`,
   `measure_counts(settings, power_run)`, `save_run`, `load_run`, `sweep_positions`.
-- **Quantum Yield** (`quantum_yield_gui.py`, its engine `quantum_yield.py`): no devices and no
-  instrument server — it reads files other tools wrote, and numbers typed in. Four tabs, each a
-  picture with its own panel. **Emission spectrum**: Load… (**Ctrl+O**) a spectrum the spectrometer
+- **Quantum Yield** (`quantum_yield_gui.py`, its engine `quantum_yield.py`): the first four tabs
+  need no devices and no instrument server — they read files other tools wrote, and numbers typed
+  in; the Sweep connects (starting the server if need be) only when it's first opened (`--sim`:
+  pretend hardware, as Power Sweep's). Five tabs, each a picture with its own panel. **Emission spectrum**: Load… (**Ctrl+O**) a spectrum the spectrometer
   saved; *Integrate* **From** (400 nm) **to the cutoff** (typed, the slider, or ← / → by 0.5 nm,
   Shift ×10; empty: the spectrum's start / end) — that part is filled under the curve, and its
   integral (a.u.·nm, trapezoids on the raw spectrum, ends interpolated), range and share of the
@@ -830,10 +831,28 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   extrapolated, N emitted / absorbed, the QY and %), then `wavelength_nm, emission, photon_flux,
   eta, integrated` (the spectrum as used; its first two columns load as a spectrum) beside
   `response_nm, response_per_photon, response_per_mW` (the response as measured) — and copies
-  of the two input files. Numbers not typed yet are saved blank. The range, bin, typed numbers, display choices and the last files loaded are kept in
+  of the two input files. Numbers not typed yet are saved blank. **Sweep**: quantum yield vs power — Power Sweep's *Run both* from inside the app
+  (`power_sweep.Sweeper`): the ND stage from *Start* to *Stop* (*Points*, even in power or in mm),
+  the PM100D's power at each, then the PDA45's count rate at the same positions, each minus its
+  dark, the laser on through both (the same laser, mirror and device rows as Power Sweep; *Switch*
+  kept for next time); the wavelength is the Measurement tab's *Excitation* (a Cobolt: its line).
+  Each point: N absorbed from its power × the transmission factor × A, N emitted = its counts / η̄,
+  QY = their ratio — the same A, η̄ and spectrum shape assumed at every power. *Data*: the counts
+  run shown (the one measured, or **Load…** a Power Sweep `_counts.csv`, **Ctrl+O**, no devices
+  needed — its power run comes with it), the numbers used (A, factor, η̄, the run's excitation —
+  orange when it isn't the typed one), the power axis (absorbed or input; log), and **Save**
+  (**Ctrl+S**): the Power Sweep files if not saved yet, and
+  `experiments/quantum_yield/<date>/qysweep_<HHMMSS>[_name]/` — a `.csv` (the inputs, A, η̄ … in
+  its header; per point `index, target_mm, position_mm, input_power_W, absorbed_power_W,
+  count_rate, count_rate_std, N_absorbed_per_s, N_emitted_per_s, quantum_yield,
+  quantum_yield_std, quantum_yield_percent`) with copies of the emission, response, power and
+  counts files. The screen: QY (%) vs power, the count rate's spread as error bars, the
+  Measurement tab's QY dashed. The range, bin, typed numbers, display choices and the last files loaded are kept in
   `saves/quantum_yield_settings.json` (the files reload at start). `--emission` / `--response`
   load given files. Scripts: `load_emission`, `emission_integral(nm, y, lo, hi)`, `load_response`,
   `emitted_photon_rate(nm, p, response, counts_per_s, lo, hi)`,
+  `qy_sweep(power_W, counts_per_s, eta, fraction, wavelength_nm, transmission, counts_std)`,
+  `save_sweep(counts_run, curve, emission, response, values, name, notes)`,
   `absorbed_fraction(blank_W, sample_W)`, `absorbed_power(input_W, fraction, transmission=0.91)`,
   `absorbed_photon_rate(power_W, wavelength_nm)`, `save_measurement(emission, response, values, name, notes)`.
 - **Galvo** (`drivers/galvo_scanner.py`, canvas object *Galvo*): the X/Y scan mirrors on the

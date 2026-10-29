@@ -3,12 +3,16 @@ spectral response, from files, and from those and the numbers typed in, the quan
 
     python quantum_yield_gui.py
     python quantum_yield_gui.py --emission <spectrum .csv> --response <spectral_response_quick .csv>
+    python quantum_yield_gui.py --sim      # the Sweep on pretend hardware: its own instrument server
+                                           # (devices_sim.json, port 47899), nothing on the bench moves
 
-No devices: it only reads files other tools wrote (quantum_yield.py says which,
-and how they're read), so it needs neither the bench nor the instrument server.
+The first four tabs need no devices: they read files other tools wrote
+(quantum_yield.py says which, and how they're read). The Sweep runs Power
+Sweep's sweeps (power_sweep.py) over the instrument server — connecting (and
+starting the server, if it isn't running) only when that tab is first opened.
 Opened from the canvas by the Quantum Yield app object, or on its own.
 
-Four tabs, each a picture on the instrument's screen with its own panel:
+Five tabs, each a picture on the instrument's screen with its own panel:
 EMISSION SPECTRUM
   Spectrum     Load… a spectrum the spectrometer saved (Ctrl+O) / Open folder.
   Integrate    From (400 nm) to the cutoff — shaded on the plot. The cutoff:
@@ -49,6 +53,23 @@ MEASUREMENT
                SAVING). Open folder: the last save's.
   The screen: the emission as photons (P·λ) and η, each normalized to its
   peak, the range integrated tinted.
+SWEEP — quantum yield vs power (quantum_yield.py, THE SWEEP)
+  Instrument   RUN SWEEP: Power Sweep's "Run both" — the ND stage from Start
+               to Stop, Points of them, spaced evenly in power (OD per mm) or
+               in mm; the PM100D's power at each (Power samples), then the
+               PDA45's count rate (Gate, Count samples) at the same positions,
+               each minus its dark; the laser on (Laser warm-up) through both
+               and off at the end, or when stopped. The wavelength is the
+               Measurement tab's Excitation (a Cobolt: its own line). Devices:
+               what each says; Switch picks the laser (kept for next time).
+  Data         the counts run shown (the one just measured, or Load… a Power
+               Sweep _counts.csv, Ctrl+O — no devices needed), the numbers
+               the conversion uses (A, the transmission factor, η̄, the
+               excitation), the power axis (absorbed or input; log), and Save
+               (Ctrl+S): the Power Sweep files (if not saved yet) and a folder
+               experiments/quantum_yield/<date>/qysweep_<time>[_name]/.
+  The screen: QY (%) at each point vs power, the count rate's spread as
+  error bars, and the Measurement tab's QY as a dashed line.
 The plots: drag a band / box to zoom, the wheel zooms, right-drag pans,
 double-click shows it all; the mouse reads off the nearest point.
 Settings, and the files last loaded, are kept for next time
@@ -56,23 +77,38 @@ Settings, and the files last loaded, are kept for next time
 """
 
 import argparse
+import dataclasses
 import json
 import math
 import os
 import sys
 from datetime import date
 
-import numpy as np
-import pygame
-
 HERE = os.path.dirname(os.path.abspath(__file__))
+SIM_PORT = 47899
+if "--sim" in sys.argv:                 # before instruments is imported: it reads these once
+    os.environ.setdefault("CANVAS_INSTRUMENT_PORT", str(SIM_PORT))
+    os.environ.setdefault("CANVAS_DEVICES", "devices_sim.json")
+
+import numpy as np  # noqa: E402
+import pygame  # noqa: E402
+
 sys.path.insert(0, HERE)
-from gui_kit import (ACCENT, AXIS_TEXT, BODY, CURVE, GOOD, LABEL, PAD, PANEL_BG, PANEL_BORDER, PANEL_W,  # noqa: E402
-                     SCREEN, TITLE, WARN, BaseApp, Plot, Series, clip_text, font, format_si, shade)
+from gui_kit import (ACCENT, AXIS_TEXT, BODY, CURVE, GOOD, LABEL, LIVE, PAD, PANEL_BG, PANEL_BORDER,  # noqa: E402
+                     PANEL_W, PENDING, ROW_H, SCREEN, STATUS_TEXT, TITLE, VALUE, WARN, BaseApp, Plot, Series, clip_text,
+                     font, format_si, shade)
+from power_sweep import DATA_DIR as SWEEP_DIR  # noqa: E402
+from power_sweep import Settings as SweepSettings  # noqa: E402
+from power_sweep import Sweeper, SweepError, load_run, run_folder, save_run  # noqa: E402
+from power_sweep_gui import App as PowerSweepWindow  # noqa: E402
+from power_sweep_gui import INTEGER_FIELDS as SWEEP_INTEGERS  # noqa: E402
+from power_sweep_gui import LIMITS as SWEEP_LIMITS  # noqa: E402
+from power_sweep_gui import SPACINGS  # noqa: E402
+from power_sweep_gui import UNITS as SWEEP_UNITS  # noqa: E402
 from quantum_yield import (DATA_DIR, EMISSION_FROM_NM, RESPONSE_DIR, RESPONSE_KINDS,  # noqa: E402
                            SPHERE_TRANSMISSION, QYError, absorbed_fraction, absorbed_photon_rate, absorbed_power,
                            emission_integral, emitted_photon_rate, load_emission, load_response,
-                           save_measurement, spectra_dir)
+                           qy_sweep, save_measurement, save_sweep, spectra_dir)
 from spectrometer_client import bin_spectrum  # noqa: E402
 
 ICON = os.path.join(HERE, "assets", "quantum_yield.png")
@@ -81,14 +117,22 @@ EMISSION_COLOR = CURVE
 RESPONSE_COLOR = (255, 196, 90)
 CUTOFF_COLOR = (255, 236, 160)
 BEAM_COLOR = (170, 140, 255)        # the excitation beam, on the Absorption screen
+QY_COLOR = (120, 225, 150)
 
-TABS = [("emission", "Emission spectrum"), ("response", "Detector response"), ("absorption", "Absorption"),
-        ("measurement", "Measurement")]
+TABS = [("emission", "Emission"), ("response", "Detector"), ("absorption", "Absorption"),
+        ("measurement", "Measurement"), ("sweep", "Sweep")]
+SWEEP_PANELS = [("instrument", "Instrument"), ("data", "Data")]
+POWER_AXES = [("absorbed", "Absorbed"), ("input", "Input")]
+SWEEP_FIELDS = ("start_mm", "stop_mm", "points", "od_per_mm", "settle_s", "warmup_s", "power_samples",
+                "count_samples", "gate_s")      # power_sweep.Settings' (its wavelength: the Excitation)
 BINS = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64]    # the Bin slider's stops (pixels)
 CUTOFF_STEP_NM = 0.5                # ← / →; with Shift, ×10
 LABELS = {"from_nm": "From", "cutoff_nm": "Cutoff", "counts_cps": "Count rate", "dark_cps": "Dark",
           "blank_W": "Blank", "sample_W": "Sample", "sphere_factor": "Power transmission factor",
-          "in_power_W": "Input power", "exc_nm": "Excitation"}
+          "in_power_W": "Input power", "exc_nm": "Excitation",
+          "start_mm": "Start", "stop_mm": "Stop", "points": "Points", "od_per_mm": "OD per mm",
+          "settle_s": "Settle", "warmup_s": "Laser warm-up", "power_samples": "Power samples",
+          "count_samples": "Count samples", "gate_s": "Gate"}
 RATE_FIELDS = ("counts_cps", "dark_cps")       # count rates, typed: "1.2e6", "1.2M", "850k"
 NM_FIELDS = ("from_nm", "cutoff_nm", "exc_nm")
 POWER_FIELDS = ("blank_W", "sample_W", "in_power_W")
@@ -97,7 +141,8 @@ DEFAULTS = {"tab": "emission", "from_nm": EMISSION_FROM_NM, "cutoff_nm": None, "
             "response_kind": "response_per_photon", "response_log": False,
             "emission_path": "", "response_path": "", "counts_cps": None, "dark_cps": 0.0,
             "blank_W": None, "sample_W": None, "sphere_factor": SPHERE_TRANSMISSION,
-            "in_power_W": None, "exc_nm": None}
+            "in_power_W": None, "exc_nm": None,
+            "sweep": {}, "laser": "", "sweep_axis": "absorbed", "sweep_log_x": False}
 
 
 def format_nm(v):
@@ -113,11 +158,20 @@ class App(BaseApp):
     TEXT_FIELDS = ("sample", "notes")
     LABELS = LABELS
     EDIT_ORDERS = [["from_nm", "cutoff_nm"], ["blank_W", "sample_W", "sphere_factor"],
-                   ["counts_cps", "dark_cps", "in_power_W", "exc_nm", "sample", "notes"]]
+                   ["counts_cps", "dark_cps", "in_power_W", "exc_nm", "sample", "notes"],
+                   ["start_mm", "stop_mm", "points", "od_per_mm", "settle_s", "warmup_s", "power_samples",
+                    "count_samples", "gate_s"]]
 
-    def __init__(self, emission=None, response=None, size=None):
-        super().__init__(size=size)
+    def __init__(self, emission=None, response=None, size=None, sim=False):
+        super().__init__("Quantum Yield" + ("  (simulated devices)" if sim else ""), size)
+        self.sweeper = None             # power_sweep.Sweeper: made when the Sweep tab is first opened
         self.settings = self.load_settings()
+        self.sweep = self.load_sweep_settings()
+        self.sweep_run = None           # the counts run the Sweep shows (measured, or loaded)
+        self.live_run = None            # the sweeper's last counts run, once it's been shown
+        self.sweep_panel = "instrument"
+        self.laser_menu = None          # the Switch button's rect while its list is open
+        self.last_state = "idle"
         self.tab = self.settings["tab"] if self.settings["tab"] in dict(TABS) else "emission"
         self.emission = None            # spectrometer_client.Spectrum, sorted by nm
         self.response = None            # quantum_yield.Response
@@ -130,12 +184,17 @@ class App(BaseApp):
             "response": Plot("wavelength (nm)", "", x_fmt=lambda v: f"{v:.1f} nm"),
             "measurement": Plot("wavelength (nm)", "each normalized to its peak",
                                 x_fmt=lambda v: f"{v:.1f} nm", y_fmt=lambda v: f"{v:.3f}"),
+            "sweep": Plot("absorbed power (µW)", "quantum yield (%)",
+                          x_fmt=lambda v: format_si(v * 1e-6, "W"), y_fmt=lambda v: f"{v:.4g} %"),
         }
         self.plots["response"].set_log(y_log=self.settings["response_log"])
+        self.plots["sweep"].set_log(x_log=self.settings["sweep_log_x"])
         for path, load in ((emission or self.settings["emission_path"], self.load_emission_file),
                            (response or self.settings["response_path"], self.load_response_file)):
             if path and os.path.exists(path):
                 load(path, quiet=not (emission or response))
+        if self.tab == "sweep":
+            self.ensure_sweeper()
 
     # --- Settings ---------------------------------------------------------------------------
     def load_settings(self):
@@ -155,10 +214,33 @@ class App(BaseApp):
                 s[key] = DEFAULTS[key]
         if not 0 < s["sphere_factor"] <= 1:
             s["sphere_factor"] = SPHERE_TRANSMISSION
+        if not isinstance(s["sweep"], dict):
+            s["sweep"] = {}
+        if s["sweep_axis"] not in dict(POWER_AXES):
+            s["sweep_axis"] = DEFAULTS["sweep_axis"]
         return s
+
+    def load_sweep_settings(self):
+        """power_sweep.Settings from the saved "sweep" ones (those that make sense)."""
+        sweep = SweepSettings()
+        for key, value in self.settings["sweep"].items():
+            try:
+                if key in SWEEP_FIELDS:
+                    value = type(getattr(sweep, key))(value)
+                    low, high = SWEEP_LIMITS.get(key, (-math.inf, math.inf))
+                    if math.isfinite(value) and low <= value <= high:
+                        setattr(sweep, key, value)
+                elif key == "spacing" and value in dict(SPACINGS):
+                    sweep.spacing = value
+            except (TypeError, ValueError):
+                pass
+        return sweep
 
     def save_settings(self):
         self.settings["tab"] = self.tab
+        self.settings["sweep"] = {k: getattr(self.sweep, k) for k in SWEEP_FIELDS + ("spacing",)}
+        if self.sweeper is not None:
+            self.settings["laser"] = self.sweeper.devices.get("laser") or ""
         try:
             os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -168,7 +250,14 @@ class App(BaseApp):
 
     # --- Fields (gui_kit types them) ------------------------------------------------------
     def field_value(self, key):
+        if key in SWEEP_FIELDS:
+            return getattr(self.sweep, key)
         return getattr(self, key) if key in self.TEXT_FIELDS else self.settings[key]
+
+    def can_edit(self, key):
+        """The sweep's settings (and the excitation it uses) wait while it runs."""
+        busy = self.sweeper is not None and self.sweeper.busy
+        return not (busy and (key in SWEEP_FIELDS or key == "exc_nm"))
 
     def format_value(self, key, value):
         if key == "cutoff_nm":
@@ -183,6 +272,8 @@ class App(BaseApp):
             return format_si(value, "W")
         if key == "sphere_factor":
             return f"{value * 100:.4g} %"
+        if key in SWEEP_FIELDS:
+            return f"{int(value)}" if key in SWEEP_INTEGERS else f"{value:.4g} {SWEEP_UNITS.get(key, '')}".strip()
         return super().format_value(key, value)
 
     def edit_text(self, key, value):
@@ -198,6 +289,14 @@ class App(BaseApp):
         if key in self.TEXT_FIELDS:
             return super().parse_value(key, text)
         t = text.strip().lower().replace(" ", "").replace("μ", "µ")
+        if key in SWEEP_FIELDS:                         # "90 mm", "300 ms", "0.05 OD/mm"
+            for unit in ("od/mm", "mm", "ms", "s"):
+                if t.endswith(unit):
+                    t = t[:-len(unit)]
+                    if unit == "ms":
+                        return super().parse_value(key, t) / 1000
+                    break
+            return super().parse_value(key, t)
         if key in NM_FIELDS + POWER_FIELDS and t in ("", "none", "all"):
             return None
         if key == "sphere_factor":                      # "91", "91%", "0.91": a percentage, or a fraction up to 1
@@ -227,6 +326,14 @@ class App(BaseApp):
             return
         if key == "cutoff_nm":
             self.set_cutoff(value)
+            return
+        if key in SWEEP_FIELDS:
+            low, high = SWEEP_LIMITS.get(key, (-math.inf, math.inf))
+            if not low <= value <= high:
+                self.say(f"{LABELS[key]}: {value:g} is outside {low:g}–{high:g}", WARN)
+                return
+            setattr(self.sweep, key, int(round(value)) if key in SWEEP_INTEGERS else value)
+            self.save_settings()
             return
         if value is not None and key in RATE_FIELDS + POWER_FIELDS and value < 0:
             self.say(f"{LABELS[key]}: can't be negative", WARN)
@@ -342,6 +449,130 @@ class App(BaseApp):
         m["qy"] = m["rate"] / m["absorbed"] if m["rate"] is not None and m["absorbed"] else None
         return m, ""
 
+    # --- The sweep: Power Sweep's, its counts turned into a yield (quantum_yield.py, THE SWEEP) --
+    def ensure_sweeper(self):
+        """The sweeper, connecting (and starting the server if need be) the first time."""
+        if self.sweeper is None:
+            self.sweeper = Sweeper().start()
+            if self.settings["laser"]:                  # the laser chosen last time
+                self.sweeper.devices["laser"] = self.settings["laser"]
+        return self.sweeper
+
+    def run_sweep(self):
+        """RUN SWEEP: stop the one under way, else power then counts (Power Sweep's Run both)."""
+        sw = self.ensure_sweeper()
+        if sw.busy:
+            sw.stop()
+            return
+        self.commit_edit()
+        nm = sw.laser_line() or self.settings["exc_nm"]
+        if nm is None:
+            self.say("type the excitation wavelength first (it's the band's center and the meter's)", WARN)
+            return
+        self.note = None
+        try:
+            sw.start_both(dataclasses.replace(self.sweep, wavelength_nm=float(nm)))
+        except SweepError as e:
+            self.say(str(e), WARN)
+
+    def set_sweep_spacing(self, spacing):
+        if not (self.sweeper and self.sweeper.busy):
+            self.sweep.spacing = spacing
+            self.save_settings()
+
+    def set_sweep_axis(self, axis):
+        self.settings["sweep_axis"] = axis
+        self.plots["sweep"].zoom = None
+        self.save_settings()
+
+    def toggle_sweep_log(self):
+        plot = self.plots["sweep"]
+        plot.set_log(x_log=not plot.x_log)
+        self.settings["sweep_log_x"] = plot.x_log
+        self.save_settings()
+
+    def update(self):
+        sw = self.sweeper
+        if sw is None:
+            return
+        if sw.state != self.last_state:
+            if sw.state == "running":
+                self.sweep_run = None                   # a new sweep: its counts, when they come
+            elif sw.state in ("done", "stopped", "error"):
+                self.say(sw.message, GOOD if sw.state == "done" else WARN)
+            self.last_state = sw.state
+        if sw.counts_run is not None and sw.counts_run is not self.live_run:
+            self.live_run = self.sweep_run = sw.counts_run
+
+    def sweep_curve(self, run=None):
+        """(qy_sweep's dict plus "power" (input, W), "wavelength", "eta", "A", "extrapolated"
+        for the shown counts run, or None, why not)."""
+        run = run or self.sweep_run
+        if run is None or not len(run):
+            return None, "run a sweep, or load a Power Sweep counts run (Data)"
+        m, why = self.measurement()
+        if m is None:
+            return None, why
+        ab, why = self.absorption()
+        if ab is None:
+            return None, f"{why} (Absorption)"
+        nm = run.meta.get("wavelength_nm")
+        nm = nm if isinstance(nm, float) else self.settings["exc_nm"]
+        if nm is None:
+            return None, "type the excitation wavelength (Measurement)"
+        power = run.column("power_W")
+        curve = qy_sweep(power, run.column("count_rate"), m["eta"], ab["A"], nm, self.settings["sphere_factor"],
+                         run.column("count_rate_std"))
+        curve.update(power=power, wavelength=nm, eta=m["eta"], A=ab["A"], extrapolated=m["extrapolated"])
+        return curve, ""
+
+    def load_sweep_file(self, path):
+        if self.sweeper is not None and self.sweeper.busy:
+            self.say("a sweep is running — load when it's done", WARN)
+            return
+        try:
+            run = load_run(path)
+        except (OSError, SweepError, ValueError) as e:
+            self.say(f"couldn't load {os.path.basename(path)}: {e}", WARN)
+            return
+        if run.kind != "counts":
+            self.say(f"{run.name} is a power run — load a counts run (…_counts.csv)", WARN)
+            return
+        self.sweep_run = run
+        self.plots["sweep"].zoom = None
+        self.say(f"sweep: {run.name}")
+
+    def save_sweep_run(self):
+        """Save the shown sweep: its Power Sweep files (if they aren't yet) and the QY folder."""
+        run = self.sweep_run
+        if run is None or not len(run):
+            self.say("nothing to save yet — run a sweep, or load one", WARN)
+            return
+        if self.sweeper is not None and self.sweeper.busy:
+            self.say("it's still running — save when it's done (or stopped)", WARN)
+            return
+        curve, why = self.sweep_curve(run)
+        if curve is None:
+            self.say(f"can't turn it into a yield yet — {why}", WARN)
+            return
+        lo, hi = self.integrated_range()
+        ab, _ = self.absorption()
+        values = {
+            "lo_nm": lo, "hi_nm": hi, "eta_mean": curve["eta"], "eta_extrapolated_share": curve["extrapolated"],
+            "blank_power_W": self.settings["blank_W"], "sample_power_W": self.settings["sample_W"],
+            "transmittance": ab["T"], "absorbed_fraction": ab["A"], "absorbance_OD": ab["OD"],
+            "power_transmission_factor": self.settings["sphere_factor"], "excitation_nm": curve["wavelength"],
+        }
+        try:
+            if run.path is None:                        # Power Sweep's own files first
+                save_run(run, self.sample, self.notes)
+            path = save_sweep(run, curve, self.emission, self.response, values, self.sample, self.notes)
+        except OSError as e:
+            self.say(f"couldn't save: {e}", WARN)
+            return
+        self.last_saved = path
+        self.say(f"saved {os.path.basename(os.path.dirname(path))}/  (sweep: {run.name})", GOOD)
+
     # --- Loading ------------------------------------------------------------------------------
     def load_emission_file(self, path, quiet=False):
         try:
@@ -380,7 +611,9 @@ class App(BaseApp):
         """Load… : Windows' own open dialog, in the kind's folder."""
         title, types = {"emission": ("Load an emission spectrum", [("Spectra", "*.csv"), ("All files", "*.*")]),
                         "response": ("Load a detector response (spectral_response_quick)",
-                                     [("Response runs", "quick_*.csv"), ("CSV", "*.csv"), ("All files", "*.*")])}[kind]
+                                     [("Response runs", "quick_*.csv"), ("CSV", "*.csv"), ("All files", "*.*")]),
+                        "sweep": ("Load a Power Sweep counts run",
+                                  [("Counts runs", "*_counts*.csv"), ("CSV", "*.csv"), ("All files", "*.*")])}[kind]
         try:
             import tkinter
             from tkinter import filedialog
@@ -399,13 +632,16 @@ class App(BaseApp):
             self.say("that's the folder's log, not a spectrum — pick one of the others", WARN)
         elif kind == "emission":
             self.load_emission_file(path)
+        elif kind == "sweep":
+            self.load_sweep_file(path)
         else:
             self.load_response_file(path)
 
     def data_folder(self, kind, make=True):
         """The loaded file's folder, else (emission) today's spectra, else the kind's folder."""
         shown = self.emission.readings.get("path") if kind == "emission" and self.emission else \
-            self.response.path if kind == "response" and self.response else None
+            self.response.path if kind == "response" and self.response else \
+            self.sweep_run.path if kind == "sweep" and self.sweep_run else None
         if shown and os.path.isdir(os.path.dirname(shown)):
             return os.path.dirname(shown)
         if kind == "measurement":
@@ -414,16 +650,20 @@ class App(BaseApp):
             if make:
                 os.makedirs(DATA_DIR, exist_ok=True)
             return DATA_DIR
-        base = spectra_dir() if kind == "emission" else RESPONSE_DIR
-        today = os.path.join(base, f"{date.today():%Y-%m-%d}")
-        if kind == "emission" and os.path.isdir(today):
+        base = {"emission": spectra_dir(), "response": RESPONSE_DIR, "sweep": SWEEP_DIR}[kind]
+        today = run_folder() if kind == "sweep" else os.path.join(base, f"{date.today():%Y-%m-%d}")
+        if kind in ("emission", "sweep") and os.path.isdir(today):
             return today
         if make:
             os.makedirs(base, exist_ok=True)
         return base
 
     def save(self):
-        """Save the measurement: inputs, numbers, results (quantum_yield.py, SAVING)."""
+        """Save the measurement: inputs, numbers, results (quantum_yield.py, SAVING); on
+        the Sweep tab, the sweep."""
+        if self.tab == "sweep":
+            self.save_sweep_run()
+            return
         m, why = self.measurement()
         if m is None:
             self.say(f"nothing to save yet — {why}", WARN)
@@ -468,8 +708,11 @@ class App(BaseApp):
             self.plots[self.tab].handle(event, self.mouse)
 
     def on_key(self, event):
+        if event.key == pygame.K_ESCAPE and self.laser_menu is not None:
+            self.laser_menu = None
+            return
         if event.mod & pygame.KMOD_CTRL:
-            if event.key == pygame.K_o and self.tab in ("emission", "response"):
+            if event.key == pygame.K_o and self.tab in ("emission", "response", "sweep"):
                 self.choose_file(self.tab)
             elif event.key == pygame.K_s:
                 self.commit_edit()
@@ -484,8 +727,17 @@ class App(BaseApp):
 
     def close(self):
         self.save_settings()
+        if self.sweeper is not None:
+            self.sweeper.close()
 
     def status_line(self):
+        sw = self.sweeper
+        if self.tab == "sweep" and sw is not None:
+            if sw.busy:
+                return sw.phase, PENDING, ""
+            if not sw.client.connected:
+                return STATUS_TEXT["offline"], LABEL, ""
+            return "", LABEL, self.sweep_run.name if self.sweep_run is not None and self.sweep_run.path else ""
         loaded = [n for n, have in (("emission", self.emission), ("detector response", self.response)) if have]
         text = "loaded: " + ", ".join(loaded) if loaded else "load an emission spectrum and a detector response"
         right = {"emission": self.emission.readings.get("file", "") if self.emission else "",
@@ -496,6 +748,8 @@ class App(BaseApp):
     def draw(self, surface, area):
         self.draw_instrument(surface, pygame.Rect(area.x, area.y, area.width - PANEL_W, area.height))
         self.draw_panel(surface, pygame.Rect(area.right - PANEL_W, area.y, PANEL_W, area.height))
+        if self.laser_menu is not None and self.tab == "sweep":
+            self.draw_laser_menu(surface, area)
 
     def draw_instrument(self, surface, area):
         body = area.inflate(-2 * PAD, -2 * PAD)
@@ -508,9 +762,9 @@ class App(BaseApp):
         title = ts.get_rect(midleft=(body.x + PAD, cy))
         surface.blit(ts, title)
         tabs_x = title.right + 24
-        tabs_w = min(640, body.right - PAD - tabs_x - 150)
-        if tabs_w > 400:
-            self.tabs(surface, tabs_x, cy - 18, tabs_w, TABS, self.tab, self.set_tab, height=36, size=15)
+        tabs_w = min(680, body.right - PAD - tabs_x - 150)
+        if tabs_w > 450:
+            self.tabs(surface, tabs_x, cy - 18, tabs_w, TABS, self.tab, self.set_tab, height=36, size=14)
         self.draw_chip(surface, tabs_x + max(tabs_w, 0) + 16, cy, body.right - PAD)
 
         screen = pygame.Rect(body.x + 12, body.y + header_h + 8, body.width - 24, body.height - header_h - 20)
@@ -520,13 +774,16 @@ class App(BaseApp):
         surface.set_clip(screen)
         try:
             {"emission": self.draw_emission_screen, "response": self.draw_response_screen,
-             "absorption": self.draw_absorption_screen,
-             "measurement": self.draw_measurement_screen}[self.tab](surface, screen)
+             "absorption": self.draw_absorption_screen, "measurement": self.draw_measurement_screen,
+             "sweep": self.draw_sweep_screen}[self.tab](surface, screen)
         finally:
             surface.set_clip(clip)
 
     def set_tab(self, key):
         self.tab = key
+        self.laser_menu = None
+        if key == "sweep":
+            self.ensure_sweeper()
 
     def chip(self):
         """(text, color) for the header: what the shown tab has."""
@@ -538,6 +795,8 @@ class App(BaseApp):
         if self.tab == "absorption":
             ab, _ = self.absorption()
             return (f"ABSORBS  {ab['A']:.2%}", GOOD) if ab else ("NO POWERS", LABEL)
+        if self.tab == "sweep":
+            return self.sweep_chip()
         m, _ = self.measurement()
         if m is not None and m["qy"] is not None:
             return f"QY  {m['qy']:.4g}", GOOD
@@ -545,6 +804,21 @@ class App(BaseApp):
             return f"N  {m['rate']:.4g} photons/s", GOOD
         have = (self.emission is not None) + (self.response is not None)
         return (f"INPUTS  {have} / 2", GOOD if have == 2 else LABEL)
+
+    def sweep_chip(self):
+        sw, run = self.sweeper, self.sweep_run
+        if sw is not None and sw.busy:
+            done, n = sw.progress
+            if sw.phase.startswith("laser warming"):
+                return f"LASER WARMING UP  ·  {sw.phase.split(': ')[-1]}", PENDING
+            if done:
+                return f"{'POWER' if sw.kind == 'power' else 'COUNTS'}  {done} / {n}", LIVE
+            return "PREPARING", PENDING
+        if run is None or not len(run):
+            return "NO SWEEP", LABEL
+        if run.path:
+            return f"FILE  {run.name}", ACCENT
+        return f"MEASURED  ·  {len(run)} points  ·  not saved", GOOD
 
     def draw_chip(self, surface, x, cy, right):
         text, color = self.chip()
@@ -696,6 +970,39 @@ class App(BaseApp):
             pygame.draw.line(surface, s.color, (box.x - 22, box.centery), (box.x - 6, box.centery), 3)
             x = box.x - 36
 
+    def draw_sweep_screen(self, surface, screen):
+        """QY (%) at each point vs power, and the Measurement tab's QY, dashed."""
+        plot, sw, run = self.plots["sweep"], self.sweeper, self.sweep_run
+        absorbed = self.settings["sweep_axis"] == "absorbed"
+        plot.x_label = f"{'absorbed' if absorbed else 'input'} power (µW)"
+        curve, why = self.sweep_curve()
+        series = []
+        if curve is not None:
+            live = sw is not None and sw.busy and run is sw.counts_run
+            x = (curve["absorbed_power"] if absorbed else curve["power"]) * 1e6
+            order = np.arange(len(x)) if live else x.argsort()
+            order = order[np.isfinite(x[order]) & np.isfinite(curve["qy"][order])]     # no power: no yield
+            series.append(Series(x[order], curve["qy"][order] * 100, color=QY_COLOR,
+                                 err=curve["qy_std"][order] * 100, mark_last=live))
+        if sw is not None and sw.busy and sw.kind == "power":
+            empty = "measuring the power at each position — the yield comes with the counts"
+        elif sw is not None and sw.busy:
+            empty = ""
+        else:
+            empty = why or "press RUN SWEEP (Instrument), or load a counts run (Data)"
+        plot.draw(surface, screen, series, self.plot_mouse(), empty)
+        m, _ = self.measurement()
+        if not series or plot.rect is None or m is None or m["qy"] is None:
+            return
+        r, (_, (ylo, yhi)) = plot.rect, plot.view
+        if plot.y_log or not ylo < m["qy"] * 100 < yhi:
+            return
+        y = round(r.y + (yhi - m["qy"] * 100) / (yhi - ylo) * (r.height - 1))
+        for x0 in range(r.x, r.right, 14):              # dashed
+            pygame.draw.line(surface, shade(GOOD, 0.8), (x0, y), (min(x0 + 7, r.right - 1), y), 2)
+        ts = font(14).render(f"Measurement tab: {m['qy'] * 100:.4g} %", True, GOOD)
+        surface.blit(ts, ts.get_rect(bottomleft=(r.x + 10, y - 4)))
+
     # The panel: one per tab.
     def draw_panel(self, surface, panel):
         pygame.draw.rect(surface, PANEL_BG, panel)
@@ -703,8 +1010,8 @@ class App(BaseApp):
         x, w = panel.x + PAD, panel.width - 2 * PAD
         y = panel.y + 18
         {"emission": self.draw_emission_panel, "response": self.draw_response_panel,
-         "absorption": self.draw_absorption_panel,
-         "measurement": self.draw_measurement_panel}[self.tab](surface, x, y, w)
+         "absorption": self.draw_absorption_panel, "measurement": self.draw_measurement_panel,
+         "sweep": self.draw_sweep_panel}[self.tab](surface, x, y, w)
 
     def file_buttons(self, surface, kind, x, y, w):
         half = (w - 10) // 2
@@ -912,6 +1219,127 @@ class App(BaseApp):
         self.button(surface, pygame.Rect(x + save_w + 10, y + 4, w - save_w - 10, 36), "Open folder",
                     lambda: self.open_folder("measurement"), size=15)
 
+    # The Sweep's panel: Instrument (Power Sweep's) / Data (the conversion, loading, saving).
+    laser_label = PowerSweepWindow.laser_label          # the laser and device rows, and the laser
+    laser_state = PowerSweepWindow.laser_state          # list, are Power Sweep's own
+    choose_laser = PowerSweepWindow.choose_laser
+    laser_row = PowerSweepWindow.laser_row
+    device_row = PowerSweepWindow.device_row
+    draw_laser_menu = PowerSweepWindow.draw_laser_menu
+
+    def draw_sweep_panel(self, surface, x, y, w):
+        y = self.tabs(surface, x, y - 6, w, SWEEP_PANELS, self.sweep_panel,
+                      lambda key: setattr(self, "sweep_panel", key))
+        if self.sweep_panel == "data":
+            self.draw_sweep_data(surface, x, y, w)
+        else:
+            self.draw_sweep_instrument(surface, x, y, w)
+
+    def draw_sweep_instrument(self, surface, x, y, w):
+        sw = self.ensure_sweeper()
+        ok = not sw.busy
+        done, n = sw.progress
+        what = "POWER" if sw.kind == "power" else "COUNTS"
+        self.progress_button(surface, pygame.Rect(x, y, w, 48), "RUN SWEEP", self.run_sweep, running=sw.busy,
+                             progress=done / n if n else 0.0,
+                             running_label=f"{what} {done} / {n}   ·   stop" if done
+                             else f"{sw.phase.upper()}   ·   stop", enabled=sw.client.connected and ok)
+        f = font(13)
+        surface.blit(f.render(clip_text("the power at each position, then the counts there", f, w), True,
+                              AXIS_TEXT), (x, y + 54))
+        y += 48 + 30
+        s = self.sweep
+        y = self.section(surface, "POSITIONS", x, y, w)
+        y = self.field_row(surface, "start_mm", "Start", x, y, w, locked=not ok)
+        y = self.field_row(surface, "stop_mm", "Stop", x, y, w, locked=not ok)
+        y = self.field_row(surface, "points", "Points", x, y, w, locked=not ok)
+        y = self.choice_row(surface, "Spacing", SPACINGS, s.spacing, self.set_sweep_spacing, x, y, w, ok)
+        if s.spacing == "power":
+            y = self.field_row(surface, "od_per_mm", "OD per mm", x, y, w, locked=not ok)
+        else:
+            y = self.text_row(surface, "Step", f"{abs(s.stop_mm - s.start_mm) / max(1, s.points - 1):.3g} mm",
+                              x, y, w)
+        y += 8
+        y = self.section(surface, "MEASUREMENT", x, y, w)
+        line = sw.laser_line()
+        if line:                                        # a Cobolt: its own line
+            y = self.text_row(surface, "Excitation", f"{line:g} nm  (the laser's)", x, y, w)
+        else:
+            y = self.field_row(surface, "exc_nm", "Excitation", x, y, w, locked=not ok)
+        y = self.field_row(surface, "settle_s", "Settle", x, y, w, locked=not ok)
+        y = self.field_row(surface, "warmup_s", "Laser warm-up", x, y, w, locked=not ok)
+        y = self.field_row(surface, "power_samples", "Power samples", x, y, w, locked=not ok)
+        y = self.field_row(surface, "count_samples", "Count samples", x, y, w, locked=not ok)
+        y = self.field_row(surface, "gate_s", "Gate", x, y, w, locked=not ok)
+        y += 8
+        y = self.section(surface, "DEVICES", x, y, w)
+        for role in ("stage", "meter", "pda", "mirror"):
+            y = self.device_row(surface, role, x, y, w)
+        self.laser_row(surface, x, y, w)
+
+    def draw_sweep_data(self, surface, x, y, w):
+        run = self.sweep_run
+        y = self.section(surface, "SHOWN", x, y, w)
+        if run is not None and len(run):
+            y = self.text_row(surface, "Counts run", run.name if run.path else "this session's (not saved)",
+                              x, y, w, color=ACCENT if run.path else TITLE)
+            ref = run.reference
+            y = self.text_row(surface, "Power run", "—" if ref is None else ref.name if ref.path else "not saved",
+                              x, y, w)
+            p = run.column("power_W")
+            p = p[np.isfinite(p)]
+            y = self.text_row(surface, "Points", f"{len(run)},  " + (f"{format_si(p.min(), 'W', 3)} – "
+                              f"{format_si(p.max(), 'W', 3)}" if len(p) else "—"), x, y, w)
+        else:
+            y = self.text_row(surface, "Counts run", "none yet", x, y, w, color=LABEL)
+            y += 2 * ROW_H
+        half = (w - 10) // 2
+        busy = self.sweeper is not None and self.sweeper.busy
+        self.button(surface, pygame.Rect(x, y + 4, half, 34), "Load…   Ctrl+O", lambda: self.choose_file("sweep"),
+                    enabled=not busy, size=15)
+        self.button(surface, pygame.Rect(x + half + 10, y + 4, w - half - 10, 34), "Runs folder",
+                    lambda: self.open_folder("sweep"), size=15)
+        y += 34 + 20
+
+        y = self.section(surface, "TO A YIELD", x, y, w)
+        curve, why = self.sweep_curve()
+        ab, _ = self.absorption()
+        y = self.text_row(surface, "Absorbed  A", f"{ab['A']:.2%}" if ab else "set on Absorption", x, y, w,
+                          color=TITLE if ab else LABEL)
+        y = self.text_row(surface, "Transmission factor", f"{self.settings['sphere_factor'] * 100:.4g} %", x, y, w)
+        m, mwhy = self.measurement()
+        y = self.text_row(surface, "Mean η̄", f"{m['eta']:.4g} counts/photon" if m else "load the inputs", x, y, w,
+                          color=TITLE if m else LABEL)
+        if curve is not None:
+            typed = self.settings["exc_nm"]
+            other = typed is not None and abs(typed - curve["wavelength"]) > 0.05
+            y = self.text_row(surface, "Excitation", f"{curve['wavelength']:g} nm (the run's)"
+                              + (f", not {typed:g}" if other else ""), x, y, w, color=WARN if other else VALUE)
+        elif run is not None and len(run):
+            f = font(14)
+            for line in self.wrap(why, f, w)[:2]:
+                surface.blit(f.render(line, True, WARN), (x, y + 6))
+                y += 20
+        else:
+            y += ROW_H
+        y += 10
+
+        y = self.section(surface, "DISPLAY", x, y, w)
+        y = self.choice_row(surface, "Power axis", POWER_AXES, self.settings["sweep_axis"], self.set_sweep_axis,
+                            x, y, w)
+        y = self.toggle_row(surface, "Log power axis", self.plots["sweep"].x_log, False, self.toggle_sweep_log,
+                            x, y, w)
+        y += 10
+
+        y = self.section(surface, "SAVE", x, y, w)
+        y = self.text_field_row(surface, "sample", "Name", "sweep", x, y, w)
+        y = self.text_field_row(surface, "notes", "Notes", "—", x, y, w)
+        save_w = (w - 10) * 2 // 3
+        self.button(surface, pygame.Rect(x, y + 4, save_w, 36), "Save   Ctrl+S", self.save_sweep_run, style="go",
+                    enabled=curve is not None and not busy)
+        self.button(surface, pygame.Rect(x + save_w + 10, y + 4, w - save_w - 10, 36), "Open folder",
+                    lambda: self.open_folder("measurement"), size=15)
+
     @staticmethod
     def wrap(text, f, width):
         lines, line = [], ""
@@ -928,8 +1356,10 @@ def main():
     parser = argparse.ArgumentParser(description="Quantum yield from an emission spectrum and the detector's response.")
     parser.add_argument("--emission", help="a spectrum .csv to load (else the last one loaded)")
     parser.add_argument("--response", help="a spectral_response_quick .csv to load (else the last one loaded)")
+    parser.add_argument("--sim", action="store_true",
+                        help=f"the Sweep on pretend hardware: devices_sim.json on its own server (port {SIM_PORT})")
     args = parser.parse_args()
-    App(args.emission, args.response).run()
+    App(args.emission, args.response, sim=args.sim).run()
 
 
 if __name__ == "__main__":

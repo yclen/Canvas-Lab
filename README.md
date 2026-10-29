@@ -45,7 +45,8 @@ same instrument server (place the app's object on the canvas: its ▶ opens the 
 - `python quantum_yield_gui.py` (*Quantum Yield app*) — no devices, files only: a saved emission
   spectrum (400 nm to a cutoff), the detector's response from a `spectral_response_quick.py` run,
   the sample's absorption (power past a blank and past the sample; 91 % of the input reaching the
-  sphere), a typed count rate and input power → the emitted and absorbed photon rates and the quantum yield.
+  sphere), a typed count rate and input power → the emitted and absorbed photon rates and the quantum yield;
+  its Sweep tab runs Power Sweep's power-then-counts sweep and plots the quantum yield vs power (`--sim` as above).
 
 Building another one: [docs/APPS.md](docs/APPS.md).
 
