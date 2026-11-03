@@ -13,6 +13,7 @@ pyserial>=3.5          # NOT the unrelated "serial" package (same import name): 
 # --- Scripts in scripts/ (calibration runs, fits, plots) --------------------
 numpy>=2.0
 matplotlib>=3.8
+scipy>=1.11            # curve fits (plot_power_sweep.py's saturation fit)
 openpyxl>=3.1         # .xlsx output (detector_power_sweep.py)
 
 # --- Lab hardware (instrument server, on the lab PC only) -------------------

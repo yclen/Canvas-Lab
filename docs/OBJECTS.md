@@ -767,7 +767,9 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   as `--device`). **Power Sweep app**: `power_sweep_gui.py` (icon `assets/power_sweep.png` /
   `.ico`: power stepping down evenly over an ND gradient); setting Size. **Quantum Yield app**:
   `quantum_yield_gui.py` (icon `assets/quantum_yield.png` / `.ico`: a laser line, a cutoff, and
-  the emission beyond it shaded); setting Size.
+  the emission beyond it shaded); setting Size. **Spectral Response app**:
+  `spectral_response_gui.py` (icon `assets/spectral_response.png` / `.ico`: a real response curve
+  over the visible spectrum); setting Size.
 - **Power Sweep** (`power_sweep_gui.py`, its engine `power_sweep.py`): the ND filter stage
   (`zaber`) stepped from Start to Stop (default 90 → 60 mm: dark to bright), Points of them, spaced
   **evenly in power** (default) or in mm. Even in power: the filter's density is linear in
@@ -783,78 +785,117 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   summed). *Run both*: one, then the other. The detection flip mirror is the shutter (up: light on
   the PM100D, the sphere dark; down: the other way round) and goes back where it was afterwards; it
   must have a known position (sync it on the canvas), and the stage and band must be homed. **The
-  laser:** each sweep turns the SuperK's emission on itself (its `emission_on` action — refused
-  while the interlock is open, which the sweep reports), waits until it says it's on, and waits
-  *Laser warm-up* (default 5 s, counted from then — the band moves meanwhile) before the first
-  reading; it turns it off at the end, and after a stop or an error. *Run both* keeps it on
-  between the two sweeps (one warm-up). A laser already on is used as it is (no warm-up) and still
-  turned off at the end; `--laser ""` leaves the laser alone (another source), and `--laser
-  cobolt_…` drives a Cobolt the same way. The header chip says PREPARING / LASER WARMING UP · 3 s
+  laser:** the Laser row's *Switch* lists the server's lasers (the SuperK, each Cobolt — its
+  line and S/N, on or off); the one picked is kept for next time (`--laser name` fixes it,
+  `--laser ""` leaves the laser alone: another source). With a Cobolt the wavelength is the
+  laser's own line (the meter's correction) and the band is left where it is. Each sweep turns
+  the laser's emission on itself (its `emission_on` action — refused while the interlock is
+  open, which the sweep reports), waits until it says it's on, and waits *Laser warm-up*
+  (default 5 s, counted from then — the band moves meanwhile) before the first reading; it turns
+  it off at the end, and after a stop or an error. *Run both* keeps it on between the two sweeps
+  (one warm-up). A laser found already on is used as it is (no warm-up, no `emission_on`) and
+  left on at the end; one still starting up (a Cobolt's TECs) is waited for. Each run's header
+  says which laser (`laser`), and a counts sweep won't follow a power run measured with another
+  laser. The header chip says PREPARING / LASER WARMING UP · 3 s
   before the first point. A reading is "fresh" when it differs from
   the one before (the server's values have no timestamp) or after a reading period with none.
-  Stop (the run button) keeps the points so far. *Data*: what's shown (run, time, dark), Load… /
-  Open folder, Save (Name, Notes, **Ctrl+S**), log axes. Saves go to
+  Stop (the run button) keeps the points so far. *Data*: what's shown (run, time, dark), Load the latest
+  power run / Load… / Open folder, Save (Name, Notes, **Ctrl+S**), log axes. Saves go to
   `experiments/power_sweep/<date>/<HHMMSS>[_name]_power.csv` / `_counts.csv`: `# key: value`
   header lines (every setting, the dark, the devices, times), then the columns (`power_W`,
   `power_std_W`, `power_raw_W` / `count_rate`, `count_rate_std`, `count_rate_raw`, `overflows`,
   with `index`, `target_mm`, `position_mm`). Saving a counts run saves its power run first if it
   isn't, and names it (`power_file`); loading a counts file loads its power run too, and a loaded
-  power run is what the next counts sweep follows. Settings are kept in
-  `saves/power_sweep_settings.json`. Scripts: `Sweeper().connect()`, `measure_power(Settings(...))`,
-  `measure_counts(settings, power_run)`, `save_run`, `load_run`, `sweep_positions`.
-- **Quantum Yield** (`quantum_yield_gui.py`, its engine `quantum_yield.py`): the first four tabs
+  power run is what the next counts sweep follows. At start the newest saved power run is loaded
+  (also a button on the counts tab when there's none), so a counts sweep can follow it without
+  measuring the power again. The counts tab's *Data* has **Linear fit**: a straight line through
+  the lowest-power points (*Fit through*, 3 by default) drawn across the plot, and the power where
+  the counts leave it by more than *Off the line by* (5 %) for good — a dashed mark, said on the
+  plot and saved in the counts file's header (`fit_slope_counts_per_W`, `linear_until_W`,
+  `departs_at_W`). Even-mm spacing puts many points at low power, which is what the fit wants.
+  The counts plot's axes start linear. Settings are kept in `saves/power_sweep_settings.json`. Scripts:
+  `Sweeper().connect()`, `measure_power(Settings(...))`, `measure_counts(settings, power_run)`, `save_run`, `load_run`, `latest_power_file`, `linear_fit`, `sweep_positions`.
+- **Quantum Yield** (`quantum_yield_gui.py`, its engine `quantum_yield.py`): the first three tabs
   need no devices and no instrument server — they read files other tools wrote, and numbers typed
-  in; the Sweep connects (starting the server if need be) only when it's first opened (`--sim`:
-  pretend hardware, as Power Sweep's). Five tabs, each a picture with its own panel. **Emission spectrum**: Load… (**Ctrl+O**) a spectrum the spectrometer
-  saved; *Integrate* **From** (400 nm) **to the cutoff** (typed, the slider, or ← / → by 0.5 nm,
-  Shift ×10; empty: the spectrum's start / end) — that part is filled under the curve, and its
-  integral (a.u.·nm, trapezoids on the raw spectrum, ends interpolated), range and share of the
-  whole are shown; Bin is for viewing only. **Detector response**: Load… a
-  `scripts/spectral_response_quick.py` run's `.csv` — its group (the folder, e.g. *PLA cap*), when
-  taken, the wavelengths (failed rows, with blanks, left out and counted), the dark rate and power;
-  plotted per photon or per mW, log axis optional. **Absorption**: the power past a *Blank* and
-  past the *Sample*, at the excitation, give T = sample / blank, the absorbed fraction A = 1 − T and
-  the absorbance (OD); the *Power transmission factor* (91 % unless set; `91`, `91 %` or `0.91`) is
-  the share of the input power that reaches the sphere. The screen shows both powers, and where the
-  input power goes (to the sphere, absorbed, passed on), as bars. **Measurement**: the quantum yield,
-  QY = N emitted / N absorbed. N emitted = C · ∫P(λ)λ dλ / ∫P(λ)λ η(λ) dλ over From to the cutoff —
-  P the emission (power per nm, any scale), λ making it photon flux (hc cancels), η the response
-  per photon (linearly interpolated, held at the nearest measured value past the run's
-  wavelengths — a warning says what share of the integrated photons that touches), C the typed
-  *Count rate* minus *Dark* (counts/s; `1.2M`, `850k` accepted). N absorbed = P λ / hc, P the
-  absorbed power = the typed *Input power* (`2.1 mW`, `350 µW`, `1e-3 W`; a bare number is mW) ×
-  the transmission factor × A, at the typed *Excitation* wavelength. Shown: the range, the mean response η̄ (= C / N emitted), both photon rates and the
-  QY (also on the header chip). The screen: P·λ and η, each normalized to its peak, the range
-  tinted. **Save** (Name, Notes, **Ctrl+S**) makes a folder per measurement,
-  `experiments/quantum_yield/<date>/qy_<HHMMSS>[_name]/` (`_2`, … if it's there already): a `.csv`
-  — `# key: value` header lines (the input files, the range, every typed number, T, A, OD, the absorbed power, η̄, the share
-  extrapolated, N emitted / absorbed, the QY and %), then `wavelength_nm, emission, photon_flux,
-  eta, integrated` (the spectrum as used; its first two columns load as a spectrum) beside
-  `response_nm, response_per_photon, response_per_mW` (the response as measured) — and copies
-  of the two input files. Numbers not typed yet are saved blank. **Sweep**: quantum yield vs power — Power Sweep's *Run both* from inside the app
-  (`power_sweep.Sweeper`): the ND stage from *Start* to *Stop* (*Points*, even in power or in mm),
-  the PM100D's power at each, then the PDA45's count rate at the same positions, each minus its
-  dark, the laser on through both (the same laser, mirror and device rows as Power Sweep; *Switch*
-  kept for next time); the wavelength is the Measurement tab's *Excitation* (a Cobolt: its line).
-  Each point: N absorbed from its power × the transmission factor × A, N emitted = its counts / η̄,
-  QY = their ratio — the same A, η̄ and spectrum shape assumed at every power. *Data*: the counts
-  run shown (the one measured, or **Load…** a Power Sweep `_counts.csv`, **Ctrl+O**, no devices
-  needed — its power run comes with it), the numbers used (A, factor, η̄, the run's excitation —
-  orange when it isn't the typed one), the power axis (absorbed or input; log), and **Save**
-  (**Ctrl+S**): the Power Sweep files if not saved yet, and
-  `experiments/quantum_yield/<date>/qysweep_<HHMMSS>[_name]/` — a `.csv` (the inputs, A, η̄ … in
-  its header; per point `index, target_mm, position_mm, input_power_W, absorbed_power_W,
-  count_rate, count_rate_std, N_absorbed_per_s, N_emitted_per_s, quantum_yield,
-  quantum_yield_std, quantum_yield_percent`) with copies of the emission, response, power and
-  counts files. The screen: QY (%) vs power, the count rate's spread as error bars, the
-  Measurement tab's QY dashed. The range, bin, typed numbers, display choices and the last files loaded are kept in
-  `saves/quantum_yield_settings.json` (the files reload at start). `--emission` / `--response`
-  load given files. Scripts: `load_emission`, `emission_integral(nm, y, lo, hi)`, `load_response`,
+  in; *Counts vs power* and *QY vs power* connect (starting the server if need be) only when one is
+  first opened (`--sim`: pretend hardware, as Power Sweep's). Five tabs, each a picture with its own
+  panel. **Emission spectrum**: Load… (**Ctrl+O**) a spectrum the spectrometer saved; *Integrate*
+  **From** (400 nm) **to the cutoff** (typed, the slider, or ← / → by 0.5 nm, Shift ×10; empty: the
+  spectrum's start / end) — that part is filled under the curve, and its integral (a.u.·nm,
+  trapezoids on the raw spectrum, ends interpolated), range and share of the whole are shown; Bin
+  is for viewing only. **Detector response**: Load… a `scripts/spectral_response_quick.py` run's
+  `.csv` — its group (the folder, e.g. *PLA cap*), when taken, the wavelengths (failed rows, with
+  blanks, left out and counted), the dark rate and power; plotted *Per* photon or mW (log axis
+  optional), or *+ Emission*: the emission as photons (P·λ) and η, each normalized to its peak, the
+  integrated range tinted. **Absorption**: the power past a *Blank* and past the *Sample*, at the
+  excitation, give T = sample / blank, the absorbed fraction A = 1 − T and the absorbance (OD). The
+  blank is measured once: typed with the *Raw beam* (no cuvette), its transmission (blank / raw) is
+  kept with its date; to measure the sample again later, type only a new raw beam and sample — the
+  blank's power is then raw × that transmission (*Blank, now*); the
+  *Power transmission factor* (91 % unless set; `91`, `91 %` or `0.91`) is the share of the input
+  power that reaches the sphere. The screen shows both powers, and the shares of the input power
+  (to the sphere, absorbed, passed on), as bars. **Counts vs power** — the measurement: *Instrument*
+  is Power Sweep's *Run both* from inside the app (`power_sweep.Sweeper`): the ND stage from
+  *Start* to *Stop* (*Points*, even in power or in mm), the PM100D's power at each, then the
+  PDA45's count rate at the same positions, each minus its dark, the laser on through both (the
+  same laser, mirror and device rows as Power Sweep; *Switch* kept for next time), at the
+  *Excitation* (a Cobolt: its line). *Data*: the counts run shown (the one measured, or **Load…** a
+  Power Sweep `_counts.csv`, **Ctrl+O**, no devices needed — its power run comes with it), the
+  *Saturation correction* (on unless switched off: C → C / (1 − τC), τ = 7.44 ns, and η corrected
+  at the rates it was measured at — `quantum_yield.py`, SATURATION), the highest count rate and its
+  correction, how many points are at most 10 Mcps, and log axes. The screen: the count rate vs the
+  input power, its spread as error bars, the corrected rates too, dashed lines at 10 Mcps (the QY's
+  points end there) and 20 Mcps (the correction good to ±2 %). **QY vs power** — the result: each
+  point's N absorbed from its power × the transmission factor × A at the run's excitation, N
+  emitted = its (corrected) counts / η̄ — η̄ = ∫P(λ)λ η(λ) dλ / ∫P(λ)λ dλ over From to the cutoff, the
+  response per photon averaged over the emission's photons (linearly interpolated, held at the
+  nearest measured value past the run's wavelengths — a warning says what share of the integrated
+  photons that touches) — and QY = their ratio, the same A, η̄ and spectrum shape assumed at every
+  power. The panel: the inputs, A, the factor, the saturation switch, η̄, the run's excitation
+  (orange when it isn't the typed one), and the sweep's one number — the mean QY of the points
+  whose measured count rate is at most 10 Mcps, with their spread (also on the header chip, and
+  dashed on the plot). **Save** (Name, Notes, **Ctrl+S** from any tab): the Power Sweep files if not
+  saved yet, and `experiments/quantum_yield/<date>/qysweep_<HHMMSS>[_name]/` — a `.csv` (the inputs,
+  A, η̄, the correction, the one QY … in its header; per point `index, target_mm, position_mm,
+  input_power_W, absorbed_power_W, count_rate, count_rate_std, count_rate_used, N_absorbed_per_s,
+  N_emitted_per_s, quantum_yield, quantum_yield_std, quantum_yield_percent`) with copies of the
+  emission, response, power and counts files. The screen: QY (%) vs absorbed or input power (log
+  optional), the count rate's spread as error bars. The range, bin, display choices and the last
+  files loaded are kept in `saves/quantum_yield_settings.json` (the files reload at start).
+  `--emission` / `--response` load given files. Scripts: `load_emission`, `emission_integral(nm, y, lo, hi)`, `load_response`,
   `emitted_photon_rate(nm, p, response, counts_per_s, lo, hi)`,
   `qy_sweep(power_W, counts_per_s, eta, fraction, wavelength_nm, transmission, counts_std)`,
   `save_sweep(counts_run, curve, emission, response, values, name, notes)`,
   `absorbed_fraction(blank_W, sample_W)`, `absorbed_power(input_W, fraction, transmission=0.91)`,
   `absorbed_photon_rate(power_W, wavelength_nm)`, `save_measurement(emission, response, values, name, notes)`.
+- **Spectral Response** (`spectral_response_gui.py`, its engine `spectral_response.py`):
+  `scripts/spectral_response_quick.py` as an app — the same measurement and the same files (the
+  engine uses the script's columns and writers). RUN SPECTRAL RESPONSE: laser off (turned off if
+  on), mirror down, the PDA45's dark; mirror up, the PM100D's zero at every wavelength; the band to
+  the first wavelength and the ND stage to where `power_to_position` puts the *Target power*; laser
+  on (at *Laser power*, if set) and *Laser warm-up* watching the power (the trace kept); then at
+  each wavelength the band (*Band width*) and the meter's wavelength, the ND stage moved until the
+  power minus the zero is within *Tolerance* of the target (≤ 5 tries; *Skip above* × the target
+  skips the wavelength, never flipping down onto the detector), the power, mirror down, *Readings /
+  λ* PDA45 readings, mirror up, the power again; response = (counts − dark) / (mean power − zero),
+  per mW and per photon. Laser off at the end (unless *Leave it on*), after a stop or an error too;
+  the mirror back where it was. `--laser ""`: not our laser — a question asks for it to be turned
+  on after the dark (Cancel stops). Three screen tabs: *Response* (per mW / per photon, a run to
+  compare with in grey), *Power* (power − zero vs. the target and its tolerance; off-target and
+  skipped wavelengths orange), *Warm-up*. Panel: *Instrument* (the run button, Wavelengths
+  `450:700:10` / a comma list / both, Band width, Target power, Tolerance, Skip above, Save as:
+  Folder, Name, Notes; Devices), *Settings* (Readings / λ, Gate (0: as it is), Dark readings,
+  Samples / power, Samples / zero, Settle, Laser warm-up, Laser power, Leave it on; the ND
+  calibration), *Data* (shown run, Load the latest / Load… / Open its folder, Compare with… /
+  Clear, per mW / per photon). Saved as it goes, like the script:
+  `experiments/spectral_response_quick/[Folder/]quick_<first>-<last>nm[_Name]_<time>/` holding the
+  `.csv` (rewritten after each wavelength; Quantum Yield and the Graphs read it), and at the end the
+  `.xlsx` (data, dark, settings — with the name, folder and notes — and warm-up sheets) and `.png`.
+  At start the newest run is shown. Settings, Folder and Name are kept in
+  `saves/spectral_response_settings.json`. Under `--sim` the pretend meter doesn't see the laser or
+  the ND filter, so a run stops at the first wavelength ("no power on the meter") — it shows the
+  flow up to there. Scripts: `Responder().connect()`, `measure(Settings(...), name, folder, notes)`,
+  `load_run`, `latest_run_file`. The device steps both this and Power Sweep use are `bench.Bench`'s.
 - **Galvo** (`drivers/galvo_scanner.py`, canvas object *Galvo*): the X/Y scan mirrors on the
   Swabian Pulse Streamer's two analog outputs. Wraps the lab drivers `../hardware drivers/galvo.py`
   (positions, scan patterns, pixel clock) and `pulse_streamer.py` (the box; its `IP_ADDRESS` is

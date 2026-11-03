@@ -54,6 +54,22 @@
       "options": {
         "address": "sim://"
       }
+    },
+    {
+      "name": "cobolt_32070",
+      "driver": "cobolt_laser",
+      "options": {
+        "serial": "32070",
+        "port": "sim://"
+      }
+    },
+    {
+      "name": "cobolt_32167",
+      "driver": "cobolt_laser",
+      "options": {
+        "serial": "32167",
+        "port": "sim://"
+      }
     }
   ]
 }

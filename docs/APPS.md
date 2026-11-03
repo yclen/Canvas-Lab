@@ -65,7 +65,10 @@ name in `devices.json`. Code says `self.devices["meter"]`, never a name; `main()
 field). The window keeps them in `saves/thing_settings.json`; a run copies them
 (`dataclasses.replace`) so editing during a run can't change it.
 
-**The runner** (Power Sweep's `Sweeper`) owns one `InstrumentClient`:
+**The runner** (Power Sweep's `Sweeper`, Spectral Response's `Responder`) owns one `InstrumentClient`.
+Subclass `bench.Bench`: it has all of the below except `measure` / `start_measure`, and the steps
+on the bench (`_need`, `_laser_on` / `_warm_up` / `_laser_off`, `_set_wavelength`, `_set_mirror` /
+`_restore_mirror`, `_move`, `_samples`, `_sleep`, `_wait`); set `CLIENT_NAME`, `DONE`, `STOPPED`.
 
 - `start()` — `client.want("thing", True)`, `client.start()`: connect without waiting (the window).
 - `connect()` — the same and wait for the device list (scripts).

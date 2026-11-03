@@ -42,11 +42,15 @@ same instrument server (place the app's object on the canvas: its ▶ opens the 
 - `python power_sweep_gui.py` (*Power Sweep app*) — the ND filter stepped through positions: power
   vs position on the PM100D, then counts vs power on the PDA45. `--sim` tries it on pretend
   hardware (its own server, `devices_sim.json`), so nothing on the bench moves.
-- `python quantum_yield_gui.py` (*Quantum Yield app*) — no devices, files only: a saved emission
-  spectrum (400 nm to a cutoff), the detector's response from a `spectral_response_quick.py` run,
-  the sample's absorption (power past a blank and past the sample; 91 % of the input reaching the
-  sphere), a typed count rate and input power → the emitted and absorbed photon rates and the quantum yield;
-  its Sweep tab runs Power Sweep's power-then-counts sweep and plots the quantum yield vs power (`--sim` as above).
+- `python quantum_yield_gui.py` (*Quantum Yield app*) — a saved emission spectrum (400 nm to a
+  cutoff), the detector's response from a `spectral_response_quick.py` run and the sample's
+  absorption (power past a blank and past the sample; 91 % of the input reaching the sphere), from
+  files; its *Counts vs power* tab runs Power Sweep's power-then-counts sweep (or loads one), and
+  *QY vs power* turns it into the quantum yield at each power, with one number from the points up to
+  10 Mcps (`--sim` as above).
+- `python spectral_response_gui.py` (*Spectral Response app*) — `spectral_response_quick.py` as a
+  window: the PDA45's response per mW and per photon, one power per wavelength (the ND stage brings
+  each to the target). Saves the same files as the script, as it goes; `--sim` as above.
 
 Building another one: [docs/APPS.md](docs/APPS.md).
 
@@ -78,6 +82,8 @@ Building another one: [docs/APPS.md](docs/APPS.md).
 | `spectrometer_gui.py`, `spectrometer_client.py` | the spectrometer's own window, and its client for scripts |
 | `power_sweep_gui.py`, `power_sweep.py` | the Power Sweep window, and its engine (sweeps, saving) for scripts |
 | `quantum_yield_gui.py`, `quantum_yield.py` | the Quantum Yield window, and its engine (loading, photon rates, the quantum yield) |
+| `spectral_response_gui.py`, `spectral_response.py` | the Spectral Response window, and its engine (the measurement, saving) for scripts |
+| `bench.py` | what the measuring engines share: the server connection, a run on a thread, the steps on the bench |
 | `devices_sim.json` | pretend versions of the bench's devices, for trying apps (`CANVAS_DEVICES`) |
 | `expressions.py` | the safe equation evaluator (Function objects) |
 | `scripts/`, `calibration/` | calibration procedures and their results |

@@ -7727,6 +7727,19 @@ class QuantumYieldApp(AppLauncher):
     LOG_NAME = "quantum_yield_app.log"
 
 
+class SpectralResponseApp(AppLauncher):
+    """Opens the Spectral Response window (spectral_response_gui.py): the PDA45's
+    response per mW and per photon, one power per wavelength."""
+
+    TYPE = "spectral_response_app"
+    MENU_LABEL = "Add spectral response app"
+    NAME = "Spectral Response app"
+    APP_NAME = "Spectral Response"
+    SCRIPT = "spectral_response_gui.py"
+    ICON_PATH = os.path.join(APP_DIR, "assets", "spectral_response.png")
+    LOG_NAME = "spectral_response_app.log"
+
+
 # ---- Flip mirror: a New Focus flipper on the NI 6363 --------------------------
 FM_BODY = (40, 42, 50)
 FM_BEAM = (110, 230, 160)
