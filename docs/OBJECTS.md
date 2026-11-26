@@ -556,7 +556,12 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   retried every 3 s inside `read()` while the other keeps reading (a failure never restarts
   the device), so its number just drops out (readouts show dashes). Options: `tagger` /
   `daq` (`auto`, serial / device name, or `sim://`), `ai_range` (±V, default 0.5),
-  `tt_channel` (2), `trigger_v` (2.5), `ai_channel` (ai0). The object has a status light
+  `tt_channel` (2), `trigger_v` (2.5), `ai_channel` (ai0), `tagger_released` (false).
+  **Release Time Tagger** (panel button, while connected) sets `tagger_released`: the
+  device restarts with the tagger closed and *not retried*, so other software (Time
+  Tagger Lab, a script) can open it; the DAQ half keeps reading and the tagger screen shows
+  "released" in blue. It's saved in devices.json, so a restarted server leaves it free too;
+  **Reclaim Time Tagger** opens it again. The object has a status light
   per half (the header light is amber while only one is reading) and big SI-scaled numbers
   (`format_si`: 295.6 k counts/s, -4.598 mV), with OVERFLOW / OVER RANGE flags. Each half
   has a small **output dot** on the right edge, level with its screen (`count_rate` top,
@@ -573,7 +578,12 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   client (`on_no_clients` hook — the canvas closed or crashed; option
   `off_when_canvas_closes`, default on), and on any driver close (device restart / removal /
   read error / server stop — the lab driver turns it off on disconnect). Param `power_level`
-  (0–100 %, 0.1 % steps, starts at the laser's own setpoint). Text readings `interlock`,
+  (0–100 %, 0.1 % steps, starts at the laser's own setpoint). Param `pulse_picker` (the rep
+  rate divider: whole numbers, 1 = every pulse, up to the laser's own max — read in `open()`;
+  starts at the laser's setting; set by hand or linked like power; left out if the laser has
+  no pulse picker). Option `base_rep_rate_mhz` (the laser's own rate — it can't be read from
+  it) adds the reading `rep_rate` (Hz = base ÷ pulse_picker). The power label shows "· ÷4
+  (19.50 MHz)". Text readings `interlock`,
   `status`, `port` are shown but not outputs (Device outputs are numbers only). Port `auto`
   tries the port the laser was last found on (`saves/superk_port.json`), then the port with
   that USB adapter's serial number, and only then nkt_tools' full scan (which opens every COM
@@ -617,11 +627,23 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   the setpoint and changes nothing; emission only by `emission_on` / `emission_off`, refused
   while the interlock is open or the laser has a fault; off on Disconnect, no clients, and any
   driver close. Param `power` (mW, 0 to `LASer:POWer:SETPoint:MAX?`, else the model number's —
-  0638-06-01-**0180**-1100 is 180 mW; setting it switches the run mode to ConstantPower first
-  if it isn't). Readings: `emission`, `power_out` (mW), `current` (mA), `interlock_ok`,
-  `wavelength` (from the model number), `hours`, and text `interlock` / `status` / `state` /
-  `run_mode` / `model` / `serial` / `port`. Action `clear_fault` (the object's "Clear fault"
-  shows while the laser is in Fault or the interlock is open). The object is a `SuperK` subclass (same head, switch and STARTING/UNKNOWN logic,
+  0638-06-01-**0180**-1100 is 180 mW): the setpoint of the run mode it's in — constant power's,
+  or in pulsed mode the pulses' ON power (`LASer:PowerModulation:POWer:SETPoint`). Setting it
+  never leaves a modulation mode (only constant current → constant power, CW either way; refused in
+  current modulation). **Pulsed mode** (manual §3.3–3.4, §7.2): action `pulsed_mode` is
+  `LASer:RUNMode PowerModulation` with the digital input on and the analog input off
+  (`…:DIGital:ENAbled 1`, `…:ANAlog:ENAbled 0`, modulator External); `constant_power_mode` goes
+  back. Going to pulsed works at any time (with emission on, the laser can then only emit less).
+  Going back to constant power is refused unless emission is off, so a pulsing beam never turns CW
+  by itself. `power` carries over. In pulsed mode, with emission on, the laser is armed and emits
+  only while its SMB digital input is high — the Pulse Streamer's **D1**, driven by **Pulse
+  control**. In constant power that input is ignored. An 06-MLD follows DC–10 MHz;
+  an 06-DPL only DC–1 kHz. Readings: `emission`, `power_out` (mW), `current` (mA),
+  `interlock_ok`, `pulsed` (1/0), `wavelength` (from the model number), `hours`, and text
+  `interlock` / `status` / `state` / `run_mode` / `modulation` (the inputs it listens to) /
+  `model` / `serial` / `port`. Action `clear_fault` (the object's "Clear fault" shows while the
+  laser is in Fault or the interlock is open); the object also has **Pulsed (digital input)** /
+  **Constant power (CW)**, and its power bar reads "pulses … mW" in pulsed mode. The object is a `SuperK` subclass (same head, switch and STARTING/UNKNOWN logic,
   via its `power_bar` / `beam_colors` / `header_text` / `recovery_buttons` hooks) with the beam
   in the laser's color. `sim://` pretends, with a `sim_open_interlock` action.
 - **Flip mirror** (`drivers/flip_mirror.py`, canvas object *Flip mirror*): wraps the lab driver
@@ -900,7 +922,8 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   Swabian Pulse Streamer's two analog outputs. Wraps the lab drivers `../hardware drivers/galvo.py`
   (positions, scan patterns, pixel clock) and `pulse_streamer.py` (the box; its `IP_ADDRESS` is
   the one place the address is set). Option `address`: `auto` (that address), an IP, or `sim://`
-  (the real driver code against a pretend box that "plays" each sequence for its length).
+  (the real driver code against a pretend box that "plays" each sequence for its length). The
+  box connection is **shared with Pulse control** through `drivers/_pulse_box.py` (see there).
   **Everything on the server side is volts**: the lab Galvo is built with `um_per_volt = 1`, so
   its "µm" are the output volts and its soft limit the box's ±1 V. Params `x_v` / `y_v` hold the
   spot (both axes go in one write; stops a scan), `clock_channel` (−1 = none), and every scan's
@@ -929,5 +952,47 @@ Each one is a Device object for one driver in `drivers/`; how devices connect is
   ahead of param values, so the object sends `start_<scan>` only once the device reports that
   scan's settings (and the pixel clock) as its own — at most 3 s, else it says so. A status line
   shows the scan and time left, over a progress bar. Pixel clock output, calibration and address
-  are Settings. Sharing the box with a future digital-pulse device will need a ref-counted
-  registry, like `zaber_stage`'s chain.
+  are Settings.
+- **Pulse control** (`drivers/laser_pulses.py`, canvas object *Pulse control*): the lasers'
+  pulses, a square wave on **one** Pulse Streamer digital line, **D1**, which is wired to every
+  Cobolt's digital modulation input, so all the lasers pulse together. It does what
+  `Hardware Control/digital_pulse_gui.py` and the Pulsing experiment's `pulser.py` did: the line
+  is high for `on_us`, then low for `off_us`, repeating (`pulses` times, 0 = until stopped),
+  hardware timed in 1 ns steps. Driver options `address` (as the galvo's — the same box),
+  `channel` (0–7, default 1), `off_when_canvas_closes`. Actions `start_pulses`, `stop_pulses`,
+  `hold_open` (the line high), `close_gate`. Changing a time while pulsing restarts the train with
+  it at once. Readings `pulsing`, `line_high`, `gate` (text), `duty` (%), `rate_hz`,
+  `period_us`, `elapsed_s`, `channel`. Connecting sends nothing; the line goes low with no
+  clients left and on any driver close.
+  **The object** (250 × 210): the pulse shape drawn to scale (three periods, scrolling while it
+  pulses) with the rate and duty cycle under it; **ON** and **OFF** boxes, which you click to type a
+  time (a bare number is µs; `200 ns`, `5 ms` and `1 s` work too); and a **PULSES ON / OFF** switch.
+  **The shape is saved with the canvas** (props `on_us`, `off_us`, `pulses`, also editable in the
+  inspector), because the server keeps param values only while it runs, and `devices.json` holds
+  options, not values. Each time the device comes up (a new session, a server restart) the saved
+  shape is sent to it. After that, a change on either side wins and is saved: one made here, or
+  one made on the device by a script or a wire. A save from before these props existed takes the
+  device's shape once instead of pushing the defaults. The pulses always start OFF.
+  *On* first sends `pulsed_mode` to every Cobolt on the server (setting *Cobolts to pulsed on
+  start*, on by default), then `start_pulses`. *Off* is `close_gate`: the line is held low, and the
+  lasers stay in pulsed mode, armed and dark. The footer says how many Cobolts are pulsed and
+  emitting (amber while pulsing with none emitting), or shows the device's last refusal. The panel
+  lists each laser's mode. **Switch all lasers to power modulation** sends `pulsed_mode` to every
+  Cobolt and follows each one until it reports `pulsed` = 1 with a digital input. The result shows
+  per laser in the panel: switched ✓, FAILED with the laser's words, or no answer after 20 s. A
+  Cobolt device still running driver code from before the mode existed has no `pulsed_mode`
+  action. The server used to drop unknown actions silently; it now warns. Such a device is
+  restarted first (`configure_device` with its own options reloads the driver), which turns its
+  emission off, so the button asks before doing it. *PULSES ON* switches only the lasers that
+  already have the new code, and never restarts one. *Lasers back to CW (emission off)* returns
+  them. Settings: pulse line, address.
+  **Sharing the box** (`drivers/_pulse_box.py`): the box has one state for all ten outputs, so
+  the galvo and the pulses share one connection per address, ref-counted. `auto` is resolved
+  first, so `auto` and the same IP are one box. The last device to let go parks the box. It is
+  not a driver (the underscore keeps it out of the list) and the server never reloads it, so the
+  connection outlives a driver restart. A pulse train keeps running while the galvo holds or
+  moves the spot: a constant write during a train re-streams the train at the new analog levels,
+  restarting it from a pulse edge. A galvo scan and a pulse train can't run together (each is a
+  sequence with its own period), so starting either while the other runs is refused with the
+  reason. The galvo's `scanning` reading and `stop_scan` only count its own sequence. A line held
+  open is carried through scans, like any held line in galvo.py.

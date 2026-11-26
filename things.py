@@ -6403,6 +6403,14 @@ PDA_SCREEN = (10, 12, 16)
 PDA_COUNTS = (110, 200, 255)    # count rate (Time Tagger)
 PDA_VOLTS = (120, 230, 150)     # mean voltage (NI DAQ)
 PDA_HALF_COLORS = {"connected": (90, 220, 120), "connecting…": (240, 190, 60)}   # else: an error (red)
+PDA_RELEASED = (120, 150, 210)        # the tagger half, released on purpose for another program
+PDA_RELEASED_TEXT = "released (free for other software)"   # as drivers/pda45.py reports it
+
+
+def pda_half_color(half_status):
+    if half_status == PDA_RELEASED_TEXT:
+        return PDA_RELEASED
+    return PDA_HALF_COLORS.get(half_status, DEVICE_STATUS_COLORS["error"])
 PDA_DOTS = ("count_rate", "voltage")    # the outputs with a dot on the right edge, top to bottom
 
 
@@ -6445,10 +6453,32 @@ class PDA45(Device):
              Prop("daq", "NI DAQ", "str", "auto",
                   prompt="NI device name, e.g. Dev1 (auto finds it; sim:// to simulate):"),
              Prop("ai_range", "AI range", "float", 0.5, min=0.1, max=10, unit="± V",
-                  prompt="Analog input range, ± volts (the card snaps to ±0.1 … ±10 V):")]
+                  prompt="Analog input range, ± volts (the card snaps to ±0.1 … ±10 V):"),
+             Prop("tagger_released", kind="bool", default=False, hidden=True)]   # Time Tagger left free
 
     def device_options(self):
-        return {"tagger": self.tagger or "auto", "daq": self.daq or "auto", "ai_range": self.ai_range}
+        return {"tagger": self.tagger or "auto", "daq": self.daq or "auto", "ai_range": self.ai_range,
+                "tagger_released": bool(self.tagger_released)}
+
+    # --- Releasing the Time Tagger for another program ---------------------------------
+    # The option restarts the device on the server (the DAQ half reopens in a
+    # moment); it's saved in devices.json, so a restarted server leaves it free too.
+    def release_tagger(self, app):
+        self.tagger_released = True
+        self._next_request = 0.0                 # _provision sends it on the next tick
+        app.save()
+
+    def reclaim_tagger(self, app):
+        self.tagger_released = False
+        self._next_request = 0.0
+        app.save()
+
+    def actions(self, app):
+        out = super().actions(app)
+        if self.connect and self.info() is not None:
+            out.insert(0, Btn("Reclaim Time Tagger", self.reclaim_tagger, style="go") if self.tagger_released
+                       else Btn("Release Time Tagger", self.release_tagger))
+        return out
 
     # --- Output dots: count_rate's level with the Time Tagger screen, voltage's with the NI DAQ one ---
     def output_point_of(self, key):
@@ -6481,7 +6511,8 @@ class PDA45(Device):
         info = self.info() if self.connect else None
         live = status == "ok" and info is not None
         values = info["values"] if live else {}
-        if live and not (values.get("tagger_status") == values.get("daq_status") == "connected"):
+        tagger_ok = values.get("tagger_status") in ("connected", PDA_RELEASED_TEXT)   # released: on purpose
+        if live and not (tagger_ok and values.get("daq_status") == "connected"):
             led_color = DEVICE_STATUS_COLORS["starting"]    # running, but one half isn't reading
         s = min(rect.width, rect.height)
         radius = max(2, s // 10)
@@ -6538,7 +6569,7 @@ class PDA45(Device):
         draw_rect(surface, (4, 4, 6), panel, width=1, border_radius=radius)
         inner = panel.inflate(-2 * pad, -pad)
         if live:
-            half_color = PDA_HALF_COLORS.get(half_status, DEVICE_STATUS_COLORS["error"])
+            half_color = pda_half_color(half_status)
         else:
             half_color = DEVICE_STATUS_COLORS.get(status, (110, 110, 120))
         label_h = round(inner.height * 0.28)
@@ -6649,6 +6680,19 @@ class SuperK(Device):
         if power is None:
             return None, "power —"
         return power / 100, f"power {power:.1f} %"
+
+    def picker_text(self):
+        """" · ÷4 (19.5 MHz)" — the pulse picker ratio, and the rep rate when the
+        device knows its base rate (base_rep_rate_mhz); "" for a laser without one."""
+        info = self.info() or {}
+        ratio = info.get("params", {}).get("pulse_picker", {}).get("value")
+        if ratio is None:
+            return ""
+        rate = info.get("values", {}).get("rep_rate")
+        if isinstance(rate, (int, float)):
+            number, unit = format_si(rate, "Hz")
+            return f" · ÷{ratio:g} ({number} {unit})"
+        return f" · ÷{ratio:g}"
 
     def beam_colors(self):
         return SK_RAINBOW
@@ -6819,12 +6863,14 @@ class SuperK(Device):
             bar = pygame.Rect(panel.x + pad, tri_r.bottom + pad // 2, panel.width - 2 * pad, max(3, small // 2))
             draw_rect(surface, (40, 42, 52), bar, border_radius=max(1, bar.height // 2))
             fraction, label = self.power_bar(power)
+            label += self.picker_text()
             if fraction is not None:
                 fill = round(bar.width * min(1.0, max(0.0, fraction)))
                 draw_rect(surface, (90, 170, 240), (bar.x, bar.y, max(1, fill), bar.height),
                           border_radius=max(1, bar.height // 2))
             y = bar.bottom + max(2, small // 4)
-            surface.blit(font.render(label, True, (170, 190, 220)), (panel.x + pad, y))
+            surface.blit(font.render(clip_text(label, font, panel.width // 2 - pad), True, (170, 190, 220)),
+                         (panel.x + pad, y))
             ls = font.render(clip_text(f"interlock: {interlock or '?'}", font, panel.width // 2), True,
                              (150, 152, 166) if interlock_ok else (240, 190, 60))
             surface.blit(ls, (panel.right - pad - ls.get_width(), y))
@@ -6883,6 +6929,11 @@ class Cobolt(SuperK):
     on Disconnect and when the canvas closes. The power setpoint (mW, up to the
     laser's maximum) can be linked; the beam is the laser's color.
 
+    "Pulsed (digital input)" puts it in power modulation: armed by its switch,
+    it emits that power only while its digital input is high — the Pulse
+    Streamer's D1 (a Pulse control object switches every Cobolt to it when it
+    starts the pulses). "Constant power (CW)" goes back, with emission off.
+
     "Serial number" picks the laser — one device per laser, so each of several
     Cobolts gets its own object. A new one takes the first plugged-in Cobolt
     no other object shows."""
@@ -6938,7 +6989,8 @@ class Cobolt(SuperK):
         info = self.info() or {}
         top = info.get("params", {}).get(self.POWER_PARAM, {}).get("max") or 0
         out = self._values().get("power_out")
-        label = f"power {power:g} mW" + (f" (out {out:.2f})" if out is not None else "")
+        label = (("pulses " if self._values().get("pulsed") == 1 else "power ") + f"{power:g} mW" +
+                 (f" (out {out:.2f})" if out is not None else ""))
         return (power / top if top else None), label
 
     def beam_colors(self):
@@ -6949,9 +7001,17 @@ class Cobolt(SuperK):
         return [shade(color, 0.7), color, shade(color, 0.7)]
 
     def recovery_buttons(self, interlock_ok, issues):
+        out = []
         if interlock_ok == 0 or self._values().get("state") == "Fault":
-            return [Btn("Clear fault", lambda app: self.run_action(app, "clear_fault"))]
-        return []
+            out.append(Btn("Clear fault", lambda app: self.run_action(app, "clear_fault")))
+        # The run mode (back to CW only with emission off: the driver refuses it while on).
+        # Pulsed: the laser emits only while its digital input (the Pulse Streamer's D1) is high.
+        pulsed = self._values().get("pulsed")
+        if pulsed == 1:
+            out.append(Btn("Constant power (CW)", lambda app: self.run_action(app, "constant_power_mode")))
+        elif pulsed == 0:
+            out.append(Btn("Pulsed (digital input)", lambda app: self.run_action(app, "pulsed_mode")))
+        return out
 
 
 
@@ -8915,6 +8975,528 @@ class Galvo(Device):
             lit = out.get(key) is not None and (key != "scanning" or out[key])
             pygame.draw.circle(surface, (151, 196, 89) if lit else (95, 94, 90),
                                (rect.right, round(_box_center(box)[1])), max(2, s // 60))
+
+
+# ---- Pulse control: the lasers' pulses, on one Pulse Streamer line ---------------------
+PC_BODY = (36, 38, 46)
+PC_WAVE = (110, 200, 255)            # the pulse train
+PC_ON = (60, 190, 110)
+PC_OFF = (70, 74, 88)
+PC_PENDING_SECONDS = 3.0             # longest the toggle shows the asked-for state before it reports
+PC_SWITCH_SECONDS = 20.0             # longest a laser's switch to power modulation is waited for
+PC_TIMES = ("on_us", "off_us", "pulses")    # the pulse shape: saved here, sent to the device on connect
+
+
+def pulse_layout(rect):
+    """The object's parts as screen rects, for a body at `rect`: drawing and clicking agree."""
+    s = rect.height
+    pad = max(2, round(s * 0.045))
+    x, w = rect.x + pad, rect.width - 2 * pad
+    header_h = round(s * 0.13)
+    wave = pygame.Rect(x, rect.y + pad + header_h + pad // 2, w, round(s * 0.27))
+    box_y = wave.bottom + pad
+    box_h = round(s * 0.15)
+    half = (w - pad) // 2
+    toggle = pygame.Rect(x, box_y + box_h + pad, w, round(s * 0.15))
+    return {"pad": pad, "header_h": header_h, "wave": wave,
+            "on": pygame.Rect(x, box_y, half, box_h), "off": pygame.Rect(x + half + pad, box_y, w - half - pad, box_h),
+            "toggle": toggle, "footer": pygame.Rect(x, toggle.bottom + pad // 2, w, rect.bottom - pad - toggle.bottom)}
+
+
+def format_us(us):
+    """A time in µs as it reads best: ns, µs, ms or s."""
+    us = float(us)
+    if us < 1:
+        return f"{us * 1000:.4g} ns"
+    if us < 1000:
+        return f"{us:.4g} µs"
+    if us < 1e6:
+        return f"{us / 1000:.4g} ms"
+    return f"{us / 1e6:.4g} s"
+
+
+class PulseControl(Device):
+    """The lasers' pulses (driver: laser_pulses): square waves on ONE Pulse
+    Streamer digital line — D1, wired to every Cobolt's digital modulation
+    input — so all the lasers pulse together. Click ON or OFF to type the time
+    the line is high / low (any length from 1 ns, in ns / µs / ms); the drawing
+    shows the pulse shape to scale, and the rate and duty cycle under it.
+
+    The shape is SAVED with the canvas: ON, OFF and the pulse count are sent
+    to the device every time it connects (a new canvas session, a server
+    restart), so they stay as you left them; a change made elsewhere (the
+    device's panel, a script, a wire) is taken on and saved too. The pulses
+    themselves always start OFF.
+
+    PULSES ON switches every connected Cobolt into its pulsed mode (power
+    modulation, digital input on) and starts the pulses; a laser with its
+    emission on then emits only during the pulses. PULSES OFF holds the line
+    low: the lasers stay in pulsed mode, armed and dark. "Lasers back to CW"
+    (in the panel) returns them to constant power — each only with its
+    emission off. The pulses also stop when the canvas closes.
+
+    "Switch all lasers to power modulation" (in the panel) does the switch on
+    its own and shows each laser's result as the laser reports it back: in
+    power modulation with its digital input on, refused (with the laser's
+    words), or no answer. A Cobolt device started before its driver had the
+    mode (old code still loaded on the server) is restarted first, which
+    turns its emission off — so that asks first.
+
+    The galvo shares the Pulse Streamer: the spot can be held or moved while
+    pulsing, but a galvo scan can't run during the pulses (either is refused
+    while the other runs, with the reason)."""
+
+    TYPE = "pulse_control"
+    MENU_LABEL = "Add pulse control"
+    NAME = "Pulse control"
+    DRIVER = "laser_pulses"
+    DEFAULT_DEVICE = "pulses"
+    SIZE = (250, 210)
+    DOT_COLOR = PC_WAVE
+    PROPS = [Prop("on_us", "ON time", "float", 50.0, min=0.001, max=1e6, unit="µs",
+                  prompt="Pulse ON (high) time, µs (0.001 = 1 ns):"),
+             Prop("off_us", "OFF time", "float", 500.0, min=0.001, max=1e7, unit="µs",
+                  prompt="Pulse OFF (low) time, µs (0.001 = 1 ns):"),
+             Prop("pulses", "Pulses (0 = until stopped)", "int", 0, min=0, max=1_000_000_000,
+                  prompt="How many pulses per start (0 = until stopped):"),
+             Prop("channel", "Pulse line", "int", 1, min=0, max=7,
+                  prompt="The Pulse Streamer digital output wired to the lasers (0–7):"),
+             Prop("set_lasers", "Cobolts to pulsed on start", "bool", True),
+             Prop("address", "Address", "str", "auto",
+                  prompt="The Pulse Streamer's IP address (auto uses pulse_streamer.py's; sim:// to simulate):")]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pending = None         # (asked-for pulsing, when) after a click, until it reports back
+        self._switch = {}            # Cobolt device -> [state, since, detail]: the last switch to pulsed
+        self._seen = None            # param -> the device's value last seen; None: not synced since live
+        self._push_until = 0.0       # the saved shape is on its way to the device until then
+        self._adopt_once = False     # saved before the shape was: take the device's, don't push
+
+    def device_options(self):
+        return {"address": self.address or "auto", "channel": int(self.channel)}
+
+    def load_props(self, d):
+        super().load_props(d)
+        self._adopt_once = "on_us" not in d          # an older save: keep the device's shape
+
+    def adopt_options(self, options):
+        super().adopt_options(options)
+        self.channel = int(self.channel)
+
+    # --- Values ---------------------------------------------------------------------------
+    def live(self):
+        return self.connect and self.status() == "ok"
+
+    def readings_now(self):
+        info = self.info() if self.connect else None
+        return info["values"] if info and info.get("status") == "ok" else {}
+
+    def times(self):
+        """(on µs, off µs): the saved shape, which the device follows."""
+        return float(self.on_us), float(self.off_us)
+
+    @staticmethod
+    def _as_device(param, value):
+        """A value as the driver stores it (whole ns; a whole number of pulses)."""
+        if param == "pulses":
+            return float(max(0, round(value)))
+        return max(0.001, round(float(value) * 1000) / 1000)
+
+    def _sync_times(self):
+        """Keep the saved shape and the device's in step: the saved one goes to
+        the device each time it comes up; after that a change on either side wins
+        (here: the panel, the inspector; there: a script, a wire) and is saved."""
+        if not self.live():
+            self._seen = None
+            return
+        client, now = instruments.client, time.monotonic()
+        if self._seen is None and self._adopt_once:          # an older save: the device's shape is kept
+            if all(self.param_value(p) is not None for p in PC_TIMES):
+                for p in PC_TIMES:
+                    v = self.param_value(p)
+                    setattr(self, p, int(v) if p == "pulses" else float(v))
+                self._adopt_once = False
+                self._seen = {p: self.param_value(p) for p in PC_TIMES}
+                if self.scene is not None:
+                    self.scene.save()
+            return
+        if self._seen is None:                               # just connected / restarted
+            for p in PC_TIMES:
+                if p not in self.links:                      # a wire drives that one
+                    client.forget(self.device, p)
+                    client.set(self.device, p, self._as_device(p, getattr(self, p)))
+            self._seen = dict.fromkeys(PC_TIMES)
+            self._push_until = now + PC_PENDING_SECONDS
+            return
+        changed = False
+        for p in PC_TIMES:
+            dev = self.param_value(p)
+            if dev is None:
+                continue
+            mine = self._as_device(p, getattr(self, p))
+            if now < self._push_until and abs(dev - mine) > 1e-9 and p not in self.links:
+                continue                                     # the saved value is on its way
+            seen = self._seen[p]
+            if seen is not None and abs(dev - seen) > 1e-9 or p in self.links:
+                if abs(dev - float(getattr(self, p))) > 1e-9:
+                    setattr(self, p, int(dev) if p == "pulses" else float(dev))   # changed there
+                    changed = True
+            elif abs(dev - mine) > 1e-9:
+                client.set(self.device, p, mine)             # changed here (the inspector)
+            self._seen[p] = dev
+        if changed and self.scene is not None:
+            self.scene.save()
+
+    def pulsing(self):
+        """True / False, the asked-for state while a click is on its way; None if not live."""
+        if self._pending is not None:
+            return self._pending[0]
+        if not self.live():
+            return None
+        return bool(self.readings_now().get("pulsing"))
+
+    def lasers(self):
+        """[(device name, its values)] for the Cobolts running on the server."""
+        client = instruments.client
+        out = []
+        for name, _options in client.devices_for("cobolt_laser"):
+            info = client.device(name)
+            if info is not None and info.get("status") == "ok":
+                out.append((name, info["values"]))
+        return out
+
+    def tick(self, dt):
+        super().tick(dt)
+        self._sync_times()
+        self._follow_switch()
+        if self._pending is not None:
+            wanted, since = self._pending
+            message = (self.info() or {}).get("message", "")
+            now = bool(self.readings_now().get("pulsing"))
+            if now == wanted or message or time.monotonic() - since > PC_PENDING_SECONDS:
+                self._pending = None
+
+    # --- Controls -------------------------------------------------------------------------
+    def toggle(self, app):
+        if not self.live():
+            return
+        if self.pulsing():
+            self.stop_pulses(app)
+        else:
+            self.start_pulses(app)
+
+    # --- Switching the lasers to power modulation ----------------------------------------
+    @staticmethod
+    def cobolt_devices():
+        """[(name, info)] for every Cobolt device on the server, whatever its status."""
+        client = instruments.client
+        return [(name, client.device(name)) for name, _o in client.devices_for("cobolt_laser")
+                if client.device(name) is not None]
+
+    @staticmethod
+    def knows_pulsed(info):
+        """Does the device run a driver with the pulsed mode? (One opened before it
+        was added still has the old code: the server ignores actions it doesn't list.)"""
+        return "pulsed_mode" in (info.get("actions") or [])
+
+    def switch_lasers(self, app, restart_old=True):
+        """Every Cobolt to power modulation, digital input on — tracked laser by laser.
+        restart_old: restart devices running old driver code first (asks: their emission goes off)."""
+        lasers = self.cobolt_devices()
+        old = [name for name, info in lasers if info.get("status") == "ok" and not self.knows_pulsed(info)]
+
+        def go():
+            now = time.monotonic()
+            for name, info in lasers:
+                if info.get("status") != "ok":
+                    self._switch[name] = ["failed", now, f"not running ({info.get('status')}): "
+                                                         f"{info.get('message') or 'connect it first'}"]
+                elif name in old:
+                    if restart_old:
+                        instruments.client.send({"op": "configure_device", "name": name,
+                                                 "options": dict(info.get("options") or {})})
+                        self._switch[name] = ["restarting", now, ""]
+                    else:
+                        self._switch[name] = ["failed", now, "old driver code: use Switch all lasers"]
+                else:
+                    self._ask_pulsed(name, info, now)
+
+        if old and restart_old and app is not None:
+            names = ", ".join(old)
+            app.confirm(f"Restart {len(old)} Cobolt device{'s' if len(old) != 1 else ''}?",
+                        f"{names}: running driver code from before power modulation was added. "
+                        f"Restarting loads the new code and turns their emission OFF.", go,
+                        ok_label="Restart and switch")
+        else:
+            go()
+
+    def _ask_pulsed(self, name, info, now):
+        instruments.client.send({"op": "action", "device": name, "name": "pulsed_mode"})
+        self._switch[name] = ["asked", now, info.get("message") or ""]   # (the message before asking)
+
+    def _follow_switch(self):
+        """Move each laser's switch along as the server reports it."""
+        now = time.monotonic()
+        for name, entry in self._switch.items():
+            state, since, detail = entry
+            if state in ("done", "failed"):
+                continue
+            info = instruments.client.device(name)
+            if info is None:
+                if now - since > PC_SWITCH_SECONDS:
+                    entry[:] = ["failed", now, "gone from the server"]
+                continue
+            message = info.get("message") or ""
+            if state == "restarting":
+                if info.get("status") == "ok" and self.knows_pulsed(info):
+                    self._ask_pulsed(name, info, now)
+                elif info.get("status") == "error":
+                    entry[:] = ["failed", now, message or "restart failed"]
+                elif now - since > PC_SWITCH_SECONDS:
+                    entry[:] = ["failed", now, "didn't come back after its restart"]
+                continue
+            v = info.get("values") or {}
+            if message.startswith("pulsed_mode:") and message != detail:
+                entry[:] = ["failed", now, message.split(":", 1)[1].strip()]
+            elif v.get("pulsed") == 1 and "digital" in str(v.get("modulation", "")):
+                entry[:] = ["done", now, f"{v.get('run_mode')}, {v.get('modulation')}"]
+            elif now - since > PC_SWITCH_SECONDS:
+                entry[:] = ["failed", now, f"still {v.get('run_mode') or '?'} — no answer"]
+
+    def switching(self):
+        return any(e[0] in ("asked", "restarting") for e in self._switch.values())
+
+    def start_pulses(self, app):
+        if self.set_lasers:
+            self.switch_lasers(app, restart_old=False)   # a restart (emission off) only from its own button
+        self._pending = (True, time.monotonic())
+        self.run_action(app, "start_pulses")
+
+    def stop_pulses(self, app):
+        self._pending = (False, time.monotonic())
+        self.run_action(app, "close_gate")              # the line low, also after a "hold open"
+
+    def lasers_to_cw(self, app):
+        for name, values in self.lasers():
+            if values.get("pulsed") == 1:
+                instruments.client.send({"op": "action", "device": name, "name": "constant_power_mode"})
+
+    def ask_time(self, app, param):
+        on, off = self.times()
+        current = on if param == "on_us" else off
+        label = "ON (high)" if param == "on_us" else "OFF (low)"
+
+        def submit(text):
+            us = parse_us(text)
+            if us is not None and us > 0:
+                us = min(self.prop(param).max, self._as_device(param, us))
+                setattr(self, param, us)                     # saved: it stays until changed
+                instruments.client.set(self.device, param, us)
+                app.save()
+        app.ask(f"Pulse {label} time — a number in µs, or with a unit (200 ns, 5 ms, 1 s):", submit,
+                value=f"{current:g}")
+
+    def on_click(self, pos, app):
+        if not self.live():
+            return False
+        lay = pulse_layout(self.screen_rect(app.camera))
+        if lay["toggle"].collidepoint(pos):
+            self.toggle(app)
+            return True
+        for key, param in (("on", "on_us"), ("off", "off_us")):
+            if lay[key].collidepoint(pos):
+                self.ask_time(app, param)
+                return True
+        return False
+
+    def actions(self, app):
+        out = []
+        if self.live():
+            if self.pulsing():
+                out.append(Btn("Pulses OFF", self.stop_pulses, style="stop"))
+            else:
+                out.append(Btn("Pulses ON", self.start_pulses, style="go"))
+            out.append(Btn("Set ON time…", lambda app: self.ask_time(app, "on_us")))
+            out.append(Btn("Set OFF time…", lambda app: self.ask_time(app, "off_us")))
+        if self.connect and instruments.client.connected:
+            out.append(Btn("Switch all lasers to power modulation", self.switch_lasers, style="go"))
+            out.append(Btn("Lasers back to CW (emission off)", self.lasers_to_cw))
+        return out + [self.connect_button()]
+
+    def state_rows(self, app):
+        rows = super().state_rows(app)
+        if not (self.connect and instruments.client.connected):
+            return rows
+        lasers = self.cobolt_devices()
+        if not lasers:
+            rows.append(Field("Lasers", "no Cobolt device on the server", color=WARN_COLOR))
+        for name, info in lasers:
+            v = info.get("values") or {}
+            nm = v.get("wavelength")
+            label = f"{nm:g} nm" if nm else name
+            if info.get("status") != "ok":
+                text, color = f"{info.get('status')}: {info.get('message') or ''}".strip(": "), WARN_COLOR
+            elif not self.knows_pulsed(info):
+                text, color = "old driver code loaded: Switch all lasers restarts it", WARN_COLOR
+            else:
+                mode = (f"power modulation ({v.get('modulation')})" if v.get("pulsed") == 1
+                        else f"{v.get('run_mode') or '?'}: ignores the pulses")
+                text = mode + (", emission on" if v.get("emission") == 1 else ", emission off")
+                color = None if v.get("pulsed") == 1 else WARN_COLOR
+            rows.append(Field(label, text, color=color))
+            entry = self._switch.get(name)
+            if entry is not None:
+                state, _since, detail = entry
+                shown = {"asked": "switching…", "restarting": "restarting with the new driver…",
+                         "done": f"switched ✓ ({detail})", "failed": f"FAILED: {detail}"}[state]
+                rows.append(Field(f"  {label} switch", shown,
+                                  color=WARN_COLOR if state == "failed" else None))
+        return rows
+
+    # --- Drawing ----------------------------------------------------------------------------
+    def _laser_summary(self):
+        """(text, color) for the footer: how many Cobolts will pulse."""
+        if self.switching():
+            done = sum(e[0] == "done" for e in self._switch.values())
+            return f"switching lasers to power modulation… {done}/{len(self._switch)}", (240, 190, 60)
+        failed = [n for n, e in self._switch.items() if e[0] == "failed"]
+        if failed:
+            return f"{len(failed)} laser{'s' if len(failed) != 1 else ''} didn't switch: see the panel", WARN_COLOR
+        old = [n for n, info in self.cobolt_devices() if info.get("status") == "ok" and not self.knows_pulsed(info)]
+        if old:
+            return "Cobolts on old driver code: Switch all lasers (panel)", WARN_COLOR
+        lasers = self.lasers()
+        if not lasers:
+            return "no Cobolt connected", (150, 150, 162)
+        pulsed = [v for _n, v in lasers if v.get("pulsed") == 1]
+        armed = [v for v in pulsed if v.get("emission") == 1]
+        text = f"Cobolts: {len(pulsed)}/{len(lasers)} pulsed · {len(armed)} emitting"
+        if self.pulsing() and not armed:
+            return text, (240, 190, 60)
+        return text, (170, 176, 192)
+
+    def draw_shape(self, surface, rect, camera):
+        status = self.status()
+        led_color = DEVICE_STATUS_COLORS.get(status, (110, 110, 120))
+        s = rect.height
+        radius = max(2, s // 14)
+        if s < 24:
+            draw_rect(surface, PC_BODY, rect, border_radius=radius)
+            return
+        draw_rect(surface, (12, 12, 16), rect.move(0, max(1, s // 30)), border_radius=radius)
+        draw_rect(surface, PC_BODY, rect, border_radius=radius)
+        draw_rect(surface, shade(PC_BODY, 1.45), rect, width=max(1, s // 80), border_radius=radius)
+        lay = pulse_layout(rect)
+        pad, header_h = lay["pad"], lay["header_h"]
+        live = status == "ok"
+        pulsing = bool(self.pulsing())
+
+        # Header: the name, the line it drives, the status light.
+        led_r = max(2, s // 32)
+        led = (rect.right - pad - led_r, rect.y + pad + header_h // 2)
+        if status in ("ok", "starting", "error", "missing", "connecting"):
+            pygame.draw.circle(surface, shade(led_color, 0.4), led, round(led_r * 1.8))
+        pygame.draw.circle(surface, led_color, led, led_r)
+        size = round(header_h * 0.72)
+        if size >= 8:
+            font = get_font(size, "bahnschrift")
+            line = font.render(f"D{int(self.channel)}", True, (130, 136, 150))
+            line_x = led[0] - 2 * led_r - pad // 2 - line.get_width()
+            surface.blit(line, (line_x, led[1] - line.get_height() // 2))
+            title = (self.text or "Pulse control").upper()
+            ts = font.render(clip_text(title, font, line_x - rect.x - 2 * pad), True, (200, 204, 218))
+            surface.blit(ts, (rect.x + pad, led[1] - ts.get_height() // 2))
+
+        # The pulse train, to scale: about three periods, scrolling while it pulses.
+        wave = lay["wave"]
+        draw_rect(surface, (12, 14, 18), wave, border_radius=max(2, radius - 2))
+        on, off = self.times()
+        period = on + off
+        top, bottom = wave.y + wave.height * 0.15, wave.y + wave.height * 0.6
+        color = PC_WAVE if pulsing else shade(PC_WAVE, 0.45)
+        periods = 3.0
+        span = wave.width - 2 * pad
+        phase = (time.monotonic() * 0.6) % 1.0 if pulsing else 0.0
+        pts = []
+        t = -phase * period
+        while t < periods * period:
+            for level, length in ((1, on), (0, off)):
+                a, b = max(0.0, t), min(periods * period, t + length)
+                if b > a:
+                    y = top if level else bottom
+                    xa = wave.x + pad + span * a / (periods * period)
+                    xb = wave.x + pad + span * b / (periods * period)
+                    pts += [(xa, y), (xb, y)]
+                t += length
+        if len(pts) >= 2:
+            pygame.draw.lines(surface, color, False, pts, max(1, s // 70))
+        small = round(s * 0.062)
+        if small >= 8:
+            font = get_font(small, "consolas")
+            info = (f"{format_rate(1e6 / period)} · {100 * on / period:.3g} % duty" if period > 0 else "")
+            ts = font.render(clip_text(info, font, wave.width - 2 * pad), True,
+                             (190, 200, 214) if pulsing else (120, 126, 140))
+            surface.blit(ts, ts.get_rect(midbottom=(wave.centerx, wave.bottom - max(1, pad // 3))))
+
+        # The two times, click to type.
+        for key, label, value in (("on", "ON", on), ("off", "OFF", off)):
+            box = lay[key]
+            draw_rect(surface, (20, 22, 28), box, border_radius=max(2, box.height // 5))
+            draw_rect(surface, shade(PC_BODY, 1.7), box, width=1, border_radius=max(2, box.height // 5))
+            if box.height >= 14:
+                lf = get_font(max(8, round(box.height * 0.36)), "bahnschrift")
+                vf = get_font(max(8, round(box.height * 0.5)), "consolas", True)
+                ls = lf.render(label, True, (140, 146, 160))
+                vs = vf.render(clip_text(format_us(value), vf, box.width - ls.get_width() - 3 * pad // 2),
+                               True, (230, 232, 240) if live else (130, 132, 144))
+                surface.blit(ls, ls.get_rect(midleft=(box.x + pad // 2, box.centery)))
+                surface.blit(vs, vs.get_rect(midright=(box.right - pad // 2, box.centery)))
+
+        # The big switch.
+        tog = lay["toggle"]
+        fill = PC_ON if pulsing else PC_OFF
+        if not live:
+            fill = shade(PC_OFF, 0.7)
+        draw_rect(surface, fill, tog, border_radius=max(2, tog.height // 4))
+        if self._pending is not None:
+            draw_rect(surface, (240, 190, 60), tog, width=max(1, s // 70), border_radius=max(2, tog.height // 4))
+        if tog.height >= 12:
+            tf = get_font(max(8, round(tog.height * 0.5)), "bahnschrift", True)
+            text = "PULSES ON" if pulsing else "PULSES OFF"
+            ts = tf.render(text if live else DEVICE_STATUS_TEXT.get(status, status), True,
+                           (245, 250, 246) if live else (150, 152, 164))
+            surface.blit(ts, ts.get_rect(center=tog.center))
+
+        # Footer: a refusal from the device, else which lasers will pulse.
+        foot = lay["footer"]
+        if small >= 8 and foot.height >= small:
+            message = (self.info() or {}).get("message", "") if self.connect else ""
+            text, color = (message, WARN_COLOR) if message and live else self._laser_summary() if live else ("", None)
+            if text:
+                ff = get_font(small, "bahnschrift")
+                ts = ff.render(clip_text(text, ff, foot.width), True, color)
+                surface.blit(ts, ts.get_rect(midleft=(foot.x, foot.centery)))
+
+
+def format_rate(hz):
+    if hz >= 1e6:
+        return f"{hz / 1e6:.4g} MHz"
+    if hz >= 1e3:
+        return f"{hz / 1e3:.4g} kHz"
+    return f"{hz:.4g} Hz"
+
+
+def parse_us(text):
+    """A typed time -> µs: a bare number is µs; ns / us / µs / ms / s may follow. None if unreadable."""
+    m = re.fullmatch(r"\s*([-+]?[\d.]+(?:e[-+]?\d+)?)\s*(ns|us|µs|ms|s)?\s*", text.strip().lower())
+    if not m:
+        return None
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return None
+    return value * {"ns": 1e-3, "us": 1.0, "µs": 1.0, "ms": 1e3, "s": 1e6, None: 1.0}[m.group(2)]
 
 
 def device_class_for(driver):

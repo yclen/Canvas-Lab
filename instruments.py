@@ -5,7 +5,9 @@ this module keeps a connection to it on a background thread, so the canvas
 never waits on hardware:
 - it only connects while some object wants it to (`client.want(key, True)` —
   a device's or the Instrument server's Connect), launching the server once if
-  nothing is listening, and then reconnects every second whenever it's down,
+  nothing is listening, and then reconnects every second whenever it's down.
+  It never relaunches a server that was up and went away (Stop server, its
+  window closed): only a Connect press (`retry_launch()`) launches again,
 - `client.set(device, param, value)` queues a value — only the newest per
   (device, param) is kept, and they go out at most SEND_HZ times a second, so
   a dragged slider can't flood a slow serial line,
@@ -162,7 +164,8 @@ class InstrumentClient:
                         self._sent.clear()          # a (re)started server: resend everything
                     self.catalog_in = False
                     self.connected = True
-                    self._serve(sock)
+                    self._launch_tried = True       # it was up: if it goes away (stopped, its
+                    self._serve(sock)               # window closed), only a Connect relaunches it
             except (OSError, ValueError):
                 if self.enabled and not self.connected and not self._launch_tried:
                     self._launch_tried = True        # nothing listening: start it (once)

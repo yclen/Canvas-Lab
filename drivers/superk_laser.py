@@ -19,12 +19,17 @@ devices.json options:
                           do). Where it was found is kept in saves/superk_port.json.
   off_when_canvas_closes  true (default): emission off when no canvas is
                           connected any more.
+  base_rep_rate_mhz       the laser's own repetition rate, MHz (not readable
+                          from it). Set it to get the rep_rate reading.
 
 params:   power_level — the laser's own setpoint, % of max (0.1 % steps);
           starts at the laser's current setting, so connecting changes nothing
+          pulse_picker — divides the repetition rate (whole numbers, 1 = every
+          pulse, up to the laser's own max); also starts at the laser's setting
 readings: emission (1 / 0, or missing while the laser is between states —
           e.g. ramping up after "on"; normal, not an error), interlock_ok (1/0),
-          interlock (text), status (text), port (text)
+          interlock (text), status (text), port (text), and with
+          base_rep_rate_mhz set, rep_rate (Hz = base / pulse_picker)
 actions:  emission_on, emission_off, reset_interlock
 
 The NKT DLL takes the port exclusively: close NKT's own Control Software first.
@@ -94,7 +99,8 @@ def auto_candidates(last, ports):
 
 
 class SuperKLaser(Driver):
-    params = {"power_level": Param(0, 100, unit="%")}
+    params = {"power_level": Param(0, 100, unit="%"),
+              "pulse_picker": Param(1, 1, default=1)}      # max: the laser's, set in open()
     readings = {"emission": Reading(), "interlock_ok": Reading(), "interlock": Reading(),
                 "status": Reading(), "port": Reading()}
     actions = ["emission_on", "emission_off", "reset_interlock"]
@@ -114,7 +120,27 @@ class SuperKLaser(Driver):
                 raise IOError(f"couldn't open the SuperK on {port} (is it on? is NKT's "
                               f"Control Software holding the port? \"auto\" would look for it)")
         self.values["power_level"] = round(self.laser.get_power_level(), 1)   # don't change it
-        print(f"  [superk] connected @ {self.laser.address}", flush=True)
+        try:                              # a laser without a pulse picker just doesn't get the param
+            top = max(1, int(self.laser.max_pulse_picker_ratio()))
+            ratio = int(self.laser.get_pulse_picker_ratio())                     # don't change it either
+            self.params = dict(self.params, pulse_picker=Param(1, top, default=1))   # this laser's range
+            self.values["pulse_picker"] = ratio
+            picker = f"pulse picker ÷{ratio}, max ÷{top}"
+            if self.base_rep_rate() is not None:
+                self.readings = dict(self.readings, rep_rate=Reading(unit="Hz"))
+        except Exception as e:
+            self.params = {k: v for k, v in self.params.items() if k != "pulse_picker"}
+            self.values.pop("pulse_picker", None)
+            picker = f"no pulse picker: {type(e).__name__}: {e}"
+        print(f"  [superk] connected @ {self.laser.address} ({picker})", flush=True)
+
+    def base_rep_rate(self):
+        """The laser's own repetition rate, Hz (the base_rep_rate_mhz option), or None."""
+        try:
+            mhz = float(self.options.get("base_rep_rate_mhz"))
+        except (TypeError, ValueError):
+            return None
+        return mhz * 1e6 if mhz > 0 else None
 
     def _connect(self, address):
         """The lab driver's SuperK, connected on `address` (None: a full scan), or None."""
@@ -141,10 +167,15 @@ class SuperKLaser(Driver):
     def apply(self, name, value):
         if name == "power_level":
             value = round(float(value), 1)    # the laser's resolution: report what it really got
+        elif name == "pulse_picker":
+            value = round(float(value))       # a whole division ratio
         return super().apply(name, value)
 
     def set_power_level(self, percent):
         self.laser.set_power_level(percent)
+
+    def set_pulse_picker(self, ratio):
+        self.laser.set_pulse_picker_ratio(int(ratio))
 
     def emission_on(self):
         code, description = self.laser.interlock()
@@ -189,6 +220,9 @@ class SuperKLaser(Driver):
         emission = self.emission()
         if emission is not None:
             values["emission"] = emission
+        base = self.base_rep_rate()
+        if base is not None and "pulse_picker" in self.values:
+            values["rep_rate"] = base / max(1, self.values["pulse_picker"])
         return values
 
     def close(self):
@@ -213,6 +247,17 @@ class SimLaser:
 
     def set_power_level(self, percent):
         self._power = float(percent)
+
+    _ratio = 1
+
+    def get_pulse_picker_ratio(self):
+        return self._ratio
+
+    def set_pulse_picker_ratio(self, ratio):
+        self._ratio = int(ratio)
+
+    def max_pulse_picker_ratio(self):
+        return 40
 
     def interlock(self):
         return self._interlock, {2: "OK", 1: "waiting for reset", 0: "interlock loop open"}[self._interlock]

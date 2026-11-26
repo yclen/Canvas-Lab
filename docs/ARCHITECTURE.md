@@ -714,7 +714,10 @@ Real hardware runs outside the canvas. Each device type's canvas object is descr
   for that driver's devices (`device_class_for`) — the place for custom looks / controls.
 - **Connecting is per object now.** `instruments.client.want(key, on)`: the link is open while
   anything wants it (a Device's **Connect**, or the Instrument server's), and the client itself
-  launches `instrument_server.py` once if nothing is listening. A driver-specific Device
+  launches `instrument_server.py` once if nothing is listening — only right after a Connect
+  press (or the first want): a server it was connected to that goes away (Stop server, its
+  console closed) is **not** relaunched; the client just waits for one, until a Connect
+  (`retry_launch()`). A driver-specific Device
   (`DRIVER` set) **never makes a device of its own**: every object of it is a view of the
   one device the server runs for its driver (`find_device`, matched by driver — and by
   `is_my_device` for a keyed driver: a Flip mirror's `mirror`, a Zaber stage's `stage`), so placing or copying more

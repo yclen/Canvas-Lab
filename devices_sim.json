@@ -70,6 +70,21 @@
         "serial": "32167",
         "port": "sim://"
       }
+    },
+    {
+      "name": "galvo",
+      "driver": "galvo_scanner",
+      "options": {
+        "address": "sim://"
+      }
+    },
+    {
+      "name": "pulses",
+      "driver": "laser_pulses",
+      "options": {
+        "address": "sim://",
+        "channel": 1
+      }
     }
   ]
 }

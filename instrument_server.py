@@ -282,6 +282,8 @@ class DeviceRunner:
                             self._warn(f"on_no_clients: {type(e).__name__}: {e}")
                     continue
                 if name not in getattr(self.driver, "actions", []):
+                    self._warn(f"{name}: the {self.driver_name} driver loaded here has no such action "
+                               f"(restart the device to load newer driver code)")
                     continue
                 try:
                     getattr(self.driver, name)(**args)

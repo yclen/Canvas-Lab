@@ -61,7 +61,8 @@
       "options": {
         "tagger": "auto",
         "daq": "auto",
-        "ai_range": 0.5
+        "ai_range": 0.5,
+        "tagger_released": true
       }
     },
     {
@@ -132,6 +133,14 @@
       "options": {
         "serial": "32222",
         "port": "auto"
+      }
+    },
+    {
+      "name": "pulses",
+      "driver": "laser_pulses",
+      "options": {
+        "address": "auto",
+        "channel": 1
       }
     }
   ]

@@ -1,7 +1,10 @@
 """galvo_scanner.py — the galvo scan mirrors, driven by the Swabian Pulse Streamer.
 
-Wraps the lab drivers `hardware drivers/galvo.py` (positions and scan patterns)
-and `pulse_streamer.py` (the box) — imported, not copied.
+Wraps the lab driver `hardware drivers/galvo.py` (positions and scan patterns)
+— imported, not copied — on the box connection it shares with the laser
+pulses (`_pulse_box.py`): a pulse train keeps running while the spot is held
+or moved; a scan and a pulse train can't run at once (starting either while
+the other runs is refused, with the reason).
 
 EVERYTHING HERE IS IN VOLTS. The lab Galvo is built with um_per_volt = 1, so
 its "um" arguments are the analog output voltages and its soft limit is the
@@ -10,7 +13,8 @@ what is shown and typed, never what a wire or a stored setting means.
 
 Connecting never moves the mirrors (the box keeps its outputs; the held
 position is unknown until something is sent). Closing the device — server
-stop, restart, removal — stops any scan, centres the mirrors and parks the box.
+stop, restart, removal — stops any scan and centres the mirrors; the box is
+parked once the laser pulses have let go of it too.
 
 devices.json options:
   address   "auto" (pulse_streamer.IP_ADDRESS), an IP address / hostname, or
@@ -26,22 +30,12 @@ readings: hold_x_v, hold_y_v (where the spot sits when not scanning),
 actions:  start_<scan> for each scan, stop_scan, center
 """
 
-import os
-import sys
 import time
 
 import numpy as np
 
+from drivers import _pulse_box
 from drivers.base import Driver, Param, Reading
-
-LAB_DRIVERS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                            "..", "..", "hardware drivers"))
-
-
-def _lab(module):
-    if LAB_DRIVERS not in sys.path:
-        sys.path.insert(0, LAB_DRIVERS)
-    return __import__(module)
 
 
 # Each scan's settings: (name, min, max, unit, default). Positions and sizes are
@@ -84,17 +78,8 @@ class GalvoScanner(Driver):
     poll_hz = 5
 
     def open(self):
-        ps_mod = _lab("pulse_streamer")
-        galvo_mod = _lab("galvo")
-        address = str(self.options.get("address") or "auto")
-        if address.startswith("sim://"):
-            self.streamer = ps_mod.PulseStreamer("sim://")
-            self.streamer.ps, self.streamer.connected = SimBox(), True
-        else:
-            self.streamer = ps_mod.PulseStreamer(None if address.lower() == "auto" else address)
-            if not self.streamer.connect():
-                raise IOError(self.streamer.last_error.splitlines()[0]
-                              if self.streamer.last_error else "no Pulse Streamer answered")
+        galvo_mod = _pulse_box.lab("galvo")
+        self.streamer = _pulse_box.acquire(self.options.get("address"))
         self.galvo = galvo_mod.Galvo(streamer=self.streamer, um_per_volt=1.0, limit_um=1.0)
         self.galvo.connect()
         self.values["x_v"] = self.values["y_v"] = None      # unknown until something is sent
@@ -161,7 +146,8 @@ class GalvoScanner(Driver):
         self._path_seq += 1
 
     def stop_scan(self):
-        self.galvo.stop()
+        if self.streamer.scanning():                 # not the laser pulses' sequence
+            self.galvo.stop()
 
     def center(self):
         self.galvo.center()
@@ -169,7 +155,7 @@ class GalvoScanner(Driver):
         self._scan_label = ""
 
     def read(self):
-        scanning = self.galvo.is_scanning()
+        scanning = self.streamer.scanning()
         held = self.galvo.voltage()
         values = {"scanning": 1.0 if scanning else 0.0, "scan": self._scan_label if scanning else "none"}
         if held is not None:
@@ -186,11 +172,16 @@ class GalvoScanner(Driver):
 
     def close(self):
         galvo = getattr(self, "galvo", None)
-        if galvo is not None and galvo.is_connected():
-            galvo.disconnect()                       # stops the scan, centres the mirrors
         streamer = getattr(self, "streamer", None)
-        if streamer is not None:
-            streamer.disconnect()                    # parks the box: digital low, analog 0 V
+        try:
+            if galvo is not None and galvo.is_connected():
+                if streamer.scanning():
+                    galvo.stop()
+                galvo.disconnect()                   # centres the mirrors (a pulse train keeps going)
+        finally:
+            if streamer is not None:
+                self.streamer = None
+                _pulse_box.release(streamer)         # the last user parks the box
 
 
 for _scan in SCANS:                                  # start_line, start_square, … (actions take no arguments)
@@ -214,37 +205,3 @@ def simplify_path(x, y, limit=PATH_POINTS):
         x, y = x[idx], y[idx]
     return np.round(x, 5).tolist(), np.round(y, 5).tolist()
 
-
-class SimBox:
-    """A pretend Pulse Streamer 8/2 (Swabian's client API, the calls the lab
-    drivers make): constant levels, and sequences that 'play' for their length."""
-
-    REPEAT_INFINITELY = -1
-
-    def __init__(self):
-        self._ends = None            # when the streamed sequence finishes; inf = forever
-
-    def constant(self, state):
-        self._ends = None
-
-    def setTrigger(self, start, rearm=None):
-        pass
-
-    def stream(self, seq, n_runs, final):
-        period = seq.getDuration() / 1e9
-        self._ends = float("inf") if n_runs < 0 else time.monotonic() + period * n_runs
-
-    def forceFinal(self):
-        self._ends = None
-
-    def isStreaming(self):
-        return self._ends is not None and time.monotonic() < self._ends
-
-    def hasFinished(self):
-        return not self.isStreaming()
-
-    def getUnderflow(self):
-        return False
-
-    def getSerial(self):
-        return "sim"

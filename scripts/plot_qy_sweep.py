@@ -47,26 +47,28 @@ import numpy as np
 
 # ---- PARAMETERS ----------------------------------------------------------------------------
 POWER_AXIS = "absorbed"         # "absorbed" or "input": the power on both plots' x axes
-POWER_MIN_MW = 0.005         # plot only points from this power (mW, on POWER_AXIS); None: from the lowest
-POWER_MAX_MW = None             # ... up to this one; None: to the highest
+POWER_MIN_MW = 0.01         # plot only points from this power (mW, on POWER_AXIS); None: from the lowest
+POWER_MAX_MW = 1.6            # ... up to this one; None: to the highest
 LOG_POWER = False               # a log power axis (both plots)
 LOG_COUNTS = False              # a log count-rate axis
 LOG_QY = False                  # a log quantum-yield axis
-COUNTS = "both"                 # "used" (corrected, as the yield used them), "measured", or "both"
+COUNTS = "both"                 # "used" (corrected, as the yield used them), "measured", or "both" — a sweep
+                                # run without the saturation correction gets one line (they are the same)
 QY_PERCENT = True               # the yield in % (else as a fraction)
 ERROR_BARS = True               # the count rate's spread (and the yield's, from it)
-SHOW_ONE_QY = True              # the sweep's one QY (its points up to qy_rate_limit_cps), dashed
+SHOW_ONE_QY = False              # the sweep's one QY (its points up to qy_rate_limit_cps), dashed
 SHOW_RATE_LIMIT = True          # on the counts plot: the count rate the one QY's points end at (if in view)
 SLOPE_MIN_SNR = 10              # the slope leaves out points whose count rate is under this × its spread
 SLOPE_WINDOW_DEC = 0.2          # ... and fits a line to the points within ± this many decades of power
 SLOPE_LOG_POWER = True          # the slope plot's power axis in log (a slope per decade reads best there)
-SHOW_SLOPE_FIT = True           # the smoothed counts the slope comes from, on the counts plot
+SHOW_SLOPE_FIT = False          # the smoothed counts the slope comes from, on the counts plot
 FIT_MODELS = "all"              # the QY fits to compare (keys of QY_MODELS), "all", or None for none
 FIT_MIN_MW = None               # fit only points from this absorbed power (mW); None: every point with a spread
 FIT_SHOW = None                 # the models drawn in the fits window (None: the FIT_SHOW_BEST best, by AIC)
 FIT_SHOW_BEST = 4
-QY_PLOT_FITS = 2                # on the QY vs power figure: that many best fits per sweep, a list of names, or 0
+QY_PLOT_FITS = 0                # on the QY vs power figure: that many best fits per sweep, a list of names, or 0
 FIT_STYLES = ["-", "--", "-.", (0, (1, 1))]     # their line styles, best first
+SHOW_ASYMPTOTE = False          # on the QY vs power figure: the best fit's projected asymptote, dotted
 # ---------------------------------------------------------------------------------------------
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -224,15 +226,15 @@ def plot_counts(ax, path, meta, c, color):
     p = c[f"{POWER_AXIS}_power_W"][i] * 1e3
     err = c["count_rate_std"][i] if ERROR_BARS else None
     name = label(path, meta)
-    if COUNTS in ("measured", "both"):
+    # Without the saturation correction the rate used IS the rate measured: one line, not two.
+    corrected = meta.get("saturation_correction") == "on" and "count_rate_used" in c
+    two = COUNTS == "both" and corrected
+    if COUNTS in ("measured", "both") or not corrected:
         ax.errorbar(p, c["count_rate"][i], yerr=err, fmt="o-", ms=3, lw=1, capsize=2, color=color,
-                    label=f"{name}: measured" if COUNTS == "both" else name)
-    if COUNTS in ("used", "both"):
-        used = c["count_rate_used"][i] if "count_rate_used" in c else c["count_rate"][i]
-        corrected = meta.get("saturation_correction") == "on"
-        ax.plot(p, used, "--" if COUNTS == "both" else "o-", ms=3, lw=1.2, color=color,
-                label=(f"{name}: " if COUNTS == "both" else name + ", ")
-                + ("corrected for saturation" if corrected else "as used (no correction)"))
+                    label=f"{name}: measured" if two else name)
+    if corrected and COUNTS in ("used", "both"):
+        ax.plot(p, c["count_rate_used"][i], "--" if two else "o-", ms=3, lw=1.2, color=color,
+                label=(f"{name}: " if two else name + ", ") + "corrected for saturation")
     s = local_slope(c) if SHOW_SLOPE_FIT else None
     if s is not None:
         ax.plot(s[0], s[3], "-", lw=3, alpha=0.35, color=color, label=f"{name}: the slope's fit")
@@ -240,32 +242,38 @@ def plot_counts(ax, path, meta, c, color):
 
 def plot_qy(ax, path, meta, c, color, fits=()):
     """One sweep's yields, and (QY_PLOT_FITS) its fits over the points fitted, in its color —
-    one line style per model — with the best one's asymptote dotted."""
+    one line style per model — with the best one's asymptote dotted (SHOW_ASYMPTOTE). Returns its legend
+    handles in order: the points, the fit(s), the asymptote."""
     i = shown(c)
     p = c[f"{POWER_AXIS}_power_W"][i] * 1e3
     scale = 100 if QY_PERCENT else 1
     qy = c["quantum_yield"][i] * scale
     err = c["quantum_yield_std"][i] * scale if ERROR_BARS else None
-    ax.errorbar(p, qy, yerr=err, fmt="o", ms=3, lw=1, capsize=2, color=color, alpha=0.7, label=label(path, meta))
     drawn = [nf for nf in fits if nf[0] in QY_PLOT_FITS] if isinstance(QY_PLOT_FITS, (list, tuple)) \
         else list(fits[:QY_PLOT_FITS or 0])
+    # with a fit drawn, the points stand alone under it; without one, they're joined by a line
+    handles = [ax.errorbar(p, qy, yerr=err, fmt="o" if drawn else "o-", ms=3, lw=1, capsize=2,
+                           color=color, alpha=0.7 if drawn else 1, label=label(path, meta))]
     if drawn:
         P = fit_points(c)[0]
         x = np.geomspace(P.min(), P.max(), 400) if LOG_POWER else np.linspace(P.min(), P.max(), 400)
         per = np.nanmedian(c[f"{POWER_AXIS}_power_W"] / c["absorbed_power_W"])    # this axis' power per absorbed
-        for k, (n, fit) in enumerate(drawn):
-            ax.plot(x * per, QY_MODELS[n][0](x, *fit["params"]) * scale, FIT_STYLES[k % len(FIT_STYLES)],
-                    color=color, lw=2, label=f"  {n}: asymptote {fit['asymptote'] * scale:.4g}"
-                                         f"{' %' if QY_PERCENT else ''}, χ²/dof {fit['chi2'] / fit['dof']:.3g}")
-        ax.axhline(drawn[0][1]["asymptote"] * scale, color=color, ls=":", lw=1)
+        for k, (n, fit) in enumerate(drawn):            # the best is "fit"; any more say which model
+            handles += ax.plot(x * per, QY_MODELS[n][0](x, *fit["params"]) * scale, FIT_STYLES[k % len(FIT_STYLES)],
+                               color=color, lw=2, label="  fit" if k == 0 else f"  fit ({n})")
+        unit = " %" if QY_PERCENT else ""
+    if drawn and SHOW_ASYMPTOTE:
+        handles.append(ax.axhline(drawn[0][1]["asymptote"] * scale, color=color, ls=":", lw=1.2,
+                                  label=f"  projected asymptote: {drawn[0][1]['asymptote'] * scale:.3g}{unit}"))
     one = number(meta.get("qy_linear_range"))
     if SHOW_ONE_QY and np.isfinite(one):
         spread = number(meta.get("qy_linear_range_std")) * scale
         limit = number(meta.get("qy_rate_limit_cps"))
-        ax.axhline(one * scale, color=color, ls="--", lw=1,
-                   label=f"  one QY: {one * scale:.4g}{' %' if QY_PERCENT else ''}"
-                         + (f" ± {spread:.2g}" if np.isfinite(spread) else "")
-                         + f" ({meta.get('qy_linear_range_points', '?')} points up to {limit / 1e6:g} Mcps)")
+        handles.append(ax.axhline(one * scale, color=color, ls="--", lw=1,
+                                  label=f"  one QY: {one * scale:.4g}{' %' if QY_PERCENT else ''}"
+                                  + (f" ± {spread:.2g}" if np.isfinite(spread) else "")
+                                  + f" ({meta.get('qy_linear_range_points', '?')} points up to {limit / 1e6:g} Mcps)"))
+    return handles
 
 
 def fit_points(c):
@@ -389,7 +397,7 @@ def plot_fits(ax, ax_res, path, meta, c, fits, color_of):
 
 def print_summary(path, meta, c):
     print(f"\n{label(path, meta)}\n  {path}")
-    for key in ("absorbed_fraction", "excitation_nm", "eta_mean", "saturation_correction", "qy_linear_range",
+    for key in ("absorbed_fraction", "absorbed_share_used", "excitation_nm", "eta_mean", "saturation_correction", "qy_linear_range",
                 "qy_linear_range_std", "qy_linear_range_points"):
         if key in meta:
             print(f"  {key}: {meta[key]}")
@@ -440,15 +448,15 @@ def main():
 
     all_fits = [fit_all(*run) for run in runs]          # [(name, fit)] per sweep, best first
     fig, ax = plt.subplots(num="Quantum yield vs power")
-    for k, (run, fits) in enumerate(zip(runs, all_fits)):
-        plot_qy(ax, *run, colors[k % len(colors)], fits)
+    handles = [h for k, (run, fits) in enumerate(zip(runs, all_fits))
+               for h in plot_qy(ax, *run, colors[k % len(colors)], fits)]
     ax.set_xlabel(power_label)
     ax.set_ylabel("quantum yield (%)" if QY_PERCENT else "quantum yield")
     ax.set_title("Quantum yield vs power")
     ax.set_xscale("log" if LOG_POWER else "linear")
     ax.set_yscale("log" if LOG_QY else "linear")
     ax.grid(alpha=0.3, which="both")
-    ax.legend(fontsize="small")
+    ax.legend(handles=handles, fontsize="small")       # each sweep's entries together: points, fit, asymptote
     fig.tight_layout()
 
     fig, ax = plt.subplots(num="Log-log slope of counts vs power")
@@ -460,8 +468,7 @@ def main():
     ax.set_ylim(min(lo, 0.8), max(hi, 2.2))
     ax.set_xlabel(power_label)
     ax.set_ylabel("d log(counts) / d log(power)")
-    ax.set_title(f"Log-log slope of counts vs power  (fit ± {SLOPE_WINDOW_DEC:g} decade, "
-                 f"points ≥ {SLOPE_MIN_SNR:g}× their spread)")
+    ax.set_title("Log-log slope of counts vs power")
     ax.set_xscale("log" if SLOPE_LOG_POWER else "linear")
     ax.grid(alpha=0.3, which="both")
     ax.legend(fontsize="small")

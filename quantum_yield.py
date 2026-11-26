@@ -2,13 +2,13 @@
 spectral response, and numbers typed in (the count rate, the beam's power). The
 engine of the Quantum Yield window (quantum_yield_gui.py), and usable from scripts:
 
-    from quantum_yield import (absorbed_fraction, absorbed_photon_rate, absorbed_power,
+    from quantum_yield import (absorbed_fraction, absorbed_share, absorbed_photon_rate, absorbed_power,
                                emitted_photon_rate, load_emission, load_response)
 
     em = load_emission("experiments/spectra/2026-10-28/spectrum_001.csv")
     r = load_response("experiments/spectral_response_quick/PLA cap/quick_450-700nm_….csv")
     n_em = emitted_photon_rate(em.nm, em.y, r, counts_per_s=1.18e6, lo=400, hi=520)["rate"]
-    a = absorbed_fraction(blank_W=2.0e-3, sample_W=1.4e-3)          # 30 % absorbed
+    a = absorbed_share(raw_W=2.2e-3, blank_W=2.0e-3, sample_W=1.4e-3)   # 27 % of the raw beam absorbed
     n_abs = absorbed_photon_rate(absorbed_power(input_W=5e-3, fraction=a), wavelength_nm=405)
     qy = n_em / n_abs
 
@@ -76,11 +76,19 @@ blank and past the sample, at the excitation wavelength:
 
     T = P_sample / P_blank,   A = 1 - T   (absorbance, OD: -log10 T)
 
-The beam's power is measured before the sphere (the input power); only a share
-of it reaches the sphere — the power transmission factor, SPHERE_TRANSMISSION
-(91 %) unless set — so the absorbed power is
+A is a share of the light past the blank, not of the light reaching the cuvette:
+the blank's own loss (the cuvette's walls, the solvent: 1 - P_blank / P_raw)
+isn't the dye's to absorb. So with the raw beam (no cuvette) measured too, the
+share of the beam the sample absorbs is
 
-    P_absorbed = P_input * transmission factor * A
+    A_raw = (P_blank - P_sample) / P_raw   (= A * P_blank / P_raw)
+
+and without one, A (too high by P_raw / P_blank). The beam's power is measured
+before the sphere (the input power); only a share of it reaches the sphere — the
+power transmission factor, SPHERE_TRANSMISSION (91 %) unless set — so the
+absorbed power is
+
+    P_absorbed = P_input * transmission factor * A_raw
 
 and the absorbed photon rate that over one photon's energy at the excitation
 wavelength:
@@ -373,8 +381,20 @@ def absorbed_fraction(blank_W, sample_W):
     return 1.0 - sample_W / blank_W
 
 
+def absorbed_share(raw_W, blank_W, sample_W):
+    """The share of the raw beam the sample absorbs, (P_blank − P_sample) / P_raw — A
+    less the blank's own loss (see ABSORPTION); raises QYError when that can't be one."""
+    if raw_W is None or not raw_W > 0:
+        raise QYError("the raw beam's power must be above zero")
+    a = absorbed_fraction(blank_W, sample_W)            # its checks
+    if blank_W > 1.2 * raw_W:
+        raise QYError("more power past the blank than in the raw beam")
+    return a * blank_W / raw_W
+
+
 def absorbed_power(input_W, fraction, transmission=SPHERE_TRANSMISSION):
-    """P_absorbed (W): the input power, times the share that reaches the sphere, times A."""
+    """P_absorbed (W): the input power, times the share that reaches the sphere, times the
+    share of it the sample absorbs (absorbed_share; A when there's no raw beam)."""
     return input_W * transmission * fraction
 
 

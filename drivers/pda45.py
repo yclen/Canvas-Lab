@@ -25,6 +25,9 @@ devices.json options:
   ai_channel  analog input (default "ai0")
   ai_range    input range ±V (default 0.5); the card snaps to its own ranges
               (±0.1 … ±10 V), and a narrow one resolves small shifts
+  tagger_released  true: leave the Time Tagger closed (not even retried), so
+              another program can use it; the DAQ half keeps reading. The
+              canvas object's "Release Time Tagger" button sets it.
 
 params:   gate — how long each reading integrates, s
 readings: count_rate (counts/s), voltage (V), overflows (events the tagger lost
@@ -33,7 +36,8 @@ readings: count_rate (counts/s), voltage (V), overflows (events the tagger lost
           tagger_status, daq_status (text)
 
 Only one program can hold the Time Tagger: close Swabian's Time Tagger Lab (or
-any script using it) first.
+any script using it) first — or release it here (tagger_released) to use it
+from that program.
 """
 
 import math
@@ -47,6 +51,7 @@ from drivers.base import Driver, Param, Reading
 LAB_DRIVERS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                             "..", "..", "hardware drivers"))
 RETRY_SECONDS = 3.0          # how often a half that's down tries to connect again
+RELEASED_TEXT = "released (free for other software)"
 
 
 def _lab(module):
@@ -73,13 +78,19 @@ class PDA45(Driver):
         self._connect_missing()
 
     # --- The two halves ------------------------------------------------------------
+    def tagger_released(self):
+        return bool(self.options.get("tagger_released"))
+
     def _connect_missing(self):
-        """Open whichever half isn't connected (at most every RETRY_SECONDS)."""
+        """Open whichever half isn't connected (at most every RETRY_SECONDS) —
+        never the tagger while it's released for another program."""
         now = time.monotonic()
         if now < self._next_try:
             return
         self._next_try = now + RETRY_SECONDS
-        if self.tagger is None:
+        if self.tagger_released():
+            self.tagger, self.tagger_status = None, RELEASED_TEXT
+        elif self.tagger is None:
             try:
                 self.tagger = self._open_tagger()
                 self.tagger_status = "connected"

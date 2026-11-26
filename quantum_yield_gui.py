@@ -40,6 +40,10 @@ ABSORPTION
                blank's power is then Raw × that transmission, whatever the laser
                does now. No raw beam: the Blank as typed. T = Sample / the
                blank's, the absorbed fraction A = 1 - T, the absorbance (OD).
+               What the yield uses is the share of the raw beam the sample
+               absorbs, (Blank − Sample) / Raw: A less the blank's own loss
+               (walls, solvent). No raw beam: A, which counts that loss as
+               the sample's (too high; the screen warns).
   To the sphere
                the Power transmission factor: the share of the input power that
                reaches the sphere (91 % unless set; "91", "91 %" or "0.91").
@@ -136,6 +140,7 @@ from power_sweep_gui import SPACINGS  # noqa: E402
 from power_sweep_gui import UNITS as SWEEP_UNITS  # noqa: E402
 from quantum_yield import (DATA_DIR, DEAD_TIME_S, EMISSION_FROM_NM, QY_RATE_LIMIT, RESPONSE_DIR,  # noqa: E402
                            RESPONSE_KINDS, SATURATION_GOOD_TO, SPHERE_TRANSMISSION, QYError, absorbed_fraction,
+                           absorbed_share,
                            ETA_SPAN_SHARE, corrected_rate, emission_integral, emitted_photon_rate, eta_span,
                            linear_range_qy, load_emission, load_response, load_saved, qy_sweep, save_sweep,
                            spectra_dir, TTA_MODELS, tta_curve, tta_fit)
@@ -477,17 +482,21 @@ class App(BaseApp):
         return s["blank_W"]
 
     def absorption(self):
-        """({"T", "A", "OD", "blank_W" (the blank's power used, blank_power)}, "") from the
-        Absorption tab's powers, or (None, why not)."""
-        blank, sample = self.blank_power(), self.settings["sample_W"]
+        """({"T", "A", "OD", "blank_W" (the blank's power used, blank_power), "absorbed" (the
+        share of the raw beam the sample absorbs, (blank − sample) / raw — A itself with
+        no raw beam), "blank_loss" (1 − blank / raw; None with no raw beam)}, "") from
+        the Absorption tab's powers, or (None, why not)."""
+        raw, blank, sample = self.settings["raw_W"], self.blank_power(), self.settings["sample_W"]
         if blank is None or sample is None:
             return None, ("type the power past the sample" if blank is not None
                           else "type the blank's power (once — with the raw beam) and the sample's")
         try:
             a = absorbed_fraction(blank, sample)
+            absorbed = absorbed_share(raw, blank, sample) if raw else a
         except QYError as e:
             return None, str(e)
-        return {"T": 1 - a, "A": a, "OD": -math.log10(1 - a) if a < 1 else math.inf, "blank_W": blank}, ""
+        return {"T": 1 - a, "A": a, "OD": -math.log10(1 - a) if a < 1 else math.inf, "blank_W": blank,
+                "absorbed": absorbed, "blank_loss": 1 - blank / raw if raw else None}, ""
 
     def conversion(self, corrected=True):
         """(emitted_photon_rate's "eta" (η̄ per photon in the sphere — the response over
@@ -622,7 +631,7 @@ class App(BaseApp):
             return None, "type the excitation wavelength (Counts vs power, Instrument)"
         power, measured = run.column("power_W"), run.column("count_rate")
         eta = self.eta_applied or m["eta"]
-        curve = qy_sweep(power, measured, eta, ab["A"], nm, self.settings["sphere_factor"],
+        curve = qy_sweep(power, measured, eta, ab["absorbed"], nm, self.settings["sphere_factor"],
                          run.column("count_rate_std"), self.dead_time())
         curve.update(power=power, measured=measured, wavelength=nm, eta=eta, eta_computed=m["eta"], A=ab["A"],
                      extrapolated=m["extrapolated"], headline=linear_range_qy(curve["qy"], measured),
@@ -671,6 +680,8 @@ class App(BaseApp):
             "blank_power_W": ab["blank_W"], "sample_power_W": self.settings["sample_W"],
             "blank_transmission": self.settings["blank_T"], "blank_transmission_from": self.settings["blank_T_from"],
             "transmittance": ab["T"], "absorbed_fraction": ab["A"], "absorbance_OD": ab["OD"],
+            "blank_loss_of_raw": ab["blank_loss"],
+            "absorbed_share_used": ab["absorbed"],     # (blank − sample) / raw; A with no raw beam
             "power_transmission_factor": self.settings["sphere_factor"], "excitation_nm": curve["wavelength"],
             "saturation_correction": "on" if self.dead_time() else "off", "dead_time_s": self.dead_time(),
         }
@@ -1041,7 +1052,7 @@ class App(BaseApp):
             return (f"FILE  {self.response.name}", ACCENT) if self.response else ("NO RESPONSE", LABEL)
         if self.tab == "absorption":
             ab, _ = self.absorption()
-            return (f"ABSORBS  {ab['A']:.2%}", GOOD) if ab else ("NO POWERS", LABEL)
+            return (f"ABSORBS  {ab['absorbed']:.2%}", GOOD) if ab else ("NO POWERS", LABEL)
         if self.tab == "counts" or (self.sweeper is not None and self.sweeper.busy):
             return self.sweep_chip()
         curve, _ = self.sweep_curve()
@@ -1197,8 +1208,14 @@ class App(BaseApp):
         y = heading("WHERE THE INPUT POWER GOES  —  shares of it", y)
         y = bar("Input power", 1.0, None, BEAM_COLOR, y)
         y = bar("Reaches the sphere", f, None, BEAM_COLOR, y)
-        y = bar("Absorbed by the sample", ab and f * ab["A"], None, GOOD, y)
-        bar("Passes the sample", ab and f * ab["T"], None, RESPONSE_COLOR, y)
+        loss = ab and ab["blank_loss"]
+        if ab is None or loss is not None:              # what the blank alone takes: not the dye's
+            y = bar("Lost to the blank", loss and f * loss, None, LABEL, y)
+        y = bar("Absorbed by the sample", ab and f * ab["absorbed"], None, GOOD, y)
+        y = bar("Passes the sample", ab and f * (1 - (loss or 0) - ab["absorbed"]), None, RESPONSE_COLOR, y)
+        if ab is not None and loss is None:
+            surface.blit(font(15).render("no raw beam: the blank's own loss is unknown, so it's counted "
+                                         "as the sample's (absorbed too high)", True, WARN), (x + label_w, y))
 
     def draw_overlay(self, surface, screen):
         """The emission as photon flux (P·λ) and the response per photon, each
@@ -1456,23 +1473,26 @@ class App(BaseApp):
         ab, why = self.absorption()
         if ab is not None:
             y = self.text_row(surface, "Transmitted  T", f"{ab['T']:.2%}", x, y, w)
-            y = self.text_row(surface, "Absorbed  A = 1 - T", f"{ab['A']:.2%}", x, y, w, color=GOOD)
+            y = self.text_row(surface, "Absorbed  A = 1 - T", f"{ab['A']:.2%}", x, y, w)
             y = self.text_row(surface, "Absorbance (OD)", f"{ab['OD']:.4g}" if math.isfinite(ab["OD"]) else "∞",
                               x, y, w)
+            raw_known = ab["blank_loss"] is not None
+            y = self.text_row(surface, "Of the raw beam" if raw_known else "Of the raw beam (no raw: A)",
+                              f"{ab['absorbed']:.2%}", x, y, w, color=GOOD if raw_known else WARN)
         else:
             f = font(14)
             for line in self.wrap(why, f, w):
                 surface.blit(f.render(line, True, WARN if self.settings["sample_W"] is not None else LABEL),
                              (x, y + 6))
                 y += 20
-            y += 3 * 31 - 20 * len(self.wrap(why, f, w))
+            y += 4 * 31 - 20 * len(self.wrap(why, f, w))
         y += 10
 
         y = self.section(surface, "TO THE SPHERE", x, y, w)
         y = self.field_row(surface, "sphere_factor", "Power transmission factor", x, y, w)
         f = font(14)
         for line in self.wrap("the share of the input power that reaches the sphere: "
-                              "absorbed power = input × this × A", f, w):
+                              "absorbed power = input × this × (blank - sample) / raw", f, w):
             surface.blit(f.render(line, True, AXIS_TEXT), (x, y + 6))
             y += 20
 
@@ -1608,8 +1628,8 @@ class App(BaseApp):
         y = self.section(surface, "TO A YIELD", x, y, w)
         curve, why = self.sweep_curve()
         ab, _ = self.absorption()
-        y = self.text_row(surface, "Absorbed  A", f"{ab['A']:.2%}" if ab else "set on Absorption", x, y, w,
-                          color=TITLE if ab else LABEL)
+        y = self.text_row(surface, "Absorbed (of raw)", f"{ab['absorbed']:.2%}" if ab else "set on Absorption",
+                          x, y, w, color=(TITLE if ab["blank_loss"] is not None else WARN) if ab else LABEL)
         y = self.text_row(surface, "Transmission factor", f"{self.settings['sphere_factor'] * 100:.4g} %", x, y, w)
         y = self.toggle_row(surface, "Saturation correction", self.settings["saturation_correction"], False,
                             self.toggle_saturation, x, y, w, hint=f"τ = {DEAD_TIME_S * 1e9:.2f} ns")

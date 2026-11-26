@@ -35,16 +35,30 @@ devices.json options:
                           "sim://" to pretend
   off_when_canvas_closes  true (default): emission off when no canvas is connected any more
 
-params:   power — the constant-power setpoint, mW (0 to the laser's maximum setpoint, a little
-          above its nominal power: 190 mW for the 180 mW 638 nm; specs hold at nominal); starts
-          at the laser's own setting, so connecting changes nothing. Setting it puts the
-          laser in constant-power run mode if it isn't.
+params:   power — the power it emits, mW (0 to the laser's maximum setpoint, a little
+          above its nominal power: 190 mW for the 180 mW 638 nm; specs hold at nominal):
+          the constant-power setpoint, or in pulsed mode the pulses' ON power. Starts at
+          the laser's own setting, so connecting changes nothing. Setting it never changes
+          the run mode, except constant current -> constant power (both CW); in current
+          modulation it's refused (that mode sets currents, not power).
 readings: emission (1 / 0, or missing while it's starting up — waiting for its TECs, warming
           up, or waiting for the key / remote signal), power_out (mW), current (mA),
           interlock_ok (1/0), interlock, status (the fault, or the state when it isn't
-          plain on / standby), state (the laser's own state word), run_mode, model,
-          wavelength (nm, from the model number), serial, port, hours
-actions:  emission_on, emission_off, clear_fault
+          plain on / standby), state (the laser's own state word), run_mode, pulsed (1/0),
+          modulation (which inputs it listens to), model, wavelength (nm, from the model
+          number), serial, port, hours
+actions:  emission_on, emission_off, clear_fault, pulsed_mode, constant_power_mode
+
+PULSED MODE (manual 3.3-3.4, 7.2) is the laser's Power Modulation run mode with
+its digital input on (SMB on the head, TTL: high = emit) and its analog input
+off: with emission on it is armed, and emits `power` only while the input is
+high — the Pulse Streamer's laser_pulses line. An 06-MLD follows DC-10 MHz
+(< 2.5 ns edges); an 06-DPL only DC-1 kHz (< 100 µs). In constant power the
+input is ignored: the laser stays CW. The mode changes only by its actions:
+into pulsed at any time (with emission on it can only emit less: just while the
+input is high), back to constant power only with emission off (so a pulsing
+beam never turns CW by itself). `power` carries over, so it emits the same
+power pulsed as CW.
 """
 
 import re
@@ -129,10 +143,11 @@ class CoboltLaser(Driver):
     params = {"power": Param(0, DEFAULT_MAX_MW, unit="mW")}
     readings = {"emission": Reading(), "power_out": Reading(unit="mW"), "current": Reading(unit="mA"),
                 "interlock_ok": Reading(), "interlock": Reading(), "status": Reading(),
-                "state": Reading(kind="text"), "run_mode": Reading(kind="text"),
+                "state": Reading(kind="text"), "run_mode": Reading(kind="text"), "pulsed": Reading(),
+                "modulation": Reading(kind="text"),
                 "model": Reading(kind="text"), "wavelength": Reading(unit="nm"),
                 "serial": Reading(kind="text"), "port": Reading(kind="text"), "hours": Reading(unit="h")}
-    actions = ["emission_on", "emission_off", "clear_fault"]
+    actions = ["emission_on", "emission_off", "clear_fault", "pulsed_mode", "constant_power_mode"]
     poll_hz = 1               # a read is 5-6 commands, 100 ms apart
     device_key = "serial"     # one device per laser
 
@@ -157,9 +172,10 @@ class CoboltLaser(Driver):
             max_mw = self._number(self._try("LASer:POWer:SETPoint:MAX?")) or model_mw or DEFAULT_MAX_MW
             self.params = {"power": Param(0, max_mw, unit="mW")}
             self.hours = self._number(self._try("LASer:HOURs?"))
-            setpoint = float(self.link.ask("LASer:ConstantPower:POWer:SETPoint?"))
-            self.values = {"power": round(setpoint, 3)}                        # don't change it
             self.run_mode = self._try("LASer:RUNMode?") or ""
+            self._read_modulation()
+            setpoint = float(self.link.ask(self._setpoint_command() + "?"))
+            self.values = {"power": round(setpoint, 3)}                        # don't change it
         except Exception:
             self.link.close()
             raise
@@ -198,11 +214,58 @@ class CoboltLaser(Driver):
             value = round(float(value), 3)
         return super().apply(name, value)
 
+    def _setpoint_command(self):
+        """The power setpoint that acts in the current run mode."""
+        if self.run_mode.lower() == "powermodulation":
+            return "LASer:PowerModulation:POWer:SETPoint"
+        return "LASer:ConstantPower:POWer:SETPoint"
+
+    def _read_modulation(self):
+        """Which modulation inputs the laser listens to (only in power modulation)."""
+        self.modulation = "none"
+        if self.run_mode.lower() == "powermodulation":
+            inputs = [name for name, cmd in (("digital", "DIGital"), ("analog", "ANAlog"))
+                      if (self._try(f"LASer:PowerModulation:{cmd}:ENAbled?") or "").strip() == "1"]
+            self.modulation = " + ".join(inputs) + " input" if inputs else "no input"
+        elif self.run_mode.lower() == "currentmodulation":
+            self.modulation = "current modulation"
+
     def set_power(self, mw):
-        if self.run_mode.lower() != "constantpower":   # the setpoint only acts in constant power
+        mode = self.run_mode.lower()
+        if mode == "currentmodulation":
+            raise RuntimeError("the laser is in current modulation, which sets currents, not power: "
+                               "pick Pulsed or Constant power")
+        if mode not in ("constantpower", "powermodulation"):    # constant current: CW either way
             self.link.ask("LASer:RUNMode ConstantPower")
             self.run_mode = "ConstantPower"
-        self.link.ask(f"LASer:ConstantPower:POWer:SETPoint {mw:.3f}")
+            self._read_modulation()
+        self.link.ask(f"{self._setpoint_command()} {mw:.3f}")
+
+    def pulsed_mode(self):
+        """Power modulation, digital input on, analog off: emits `power` while the input is high."""
+        self._change_mode("PowerModulation", needs_off=False)
+        self.link.ask("LASer:PowerModulation:DIGital:ENAbled 1")
+        self.link.ask("LASer:PowerModulation:ANAlog:ENAbled 0")
+        self._try("LASer:PowerModulation:DIGital:MODulator External")   # not commands from the PC
+        self._finish_mode()
+
+    def constant_power_mode(self):
+        """CW at `power`; the modulation input is ignored."""
+        self._change_mode("ConstantPower", needs_off=True)
+        self._finish_mode()
+
+    def _change_mode(self, mode, needs_off):
+        if self.run_mode.lower() == mode.lower() and not needs_off:
+            return                                     # already there (the inputs are set again)
+        if needs_off and self.link.ask("STATe?") not in NOT_EMITTING:
+            raise RuntimeError("turn emission off first: a pulsed laser goes back to CW only while it's off")
+        self.link.ask(f"LASer:RUNMode {mode}")
+        self.run_mode = mode
+
+    def _finish_mode(self):
+        self.run_mode = self._try("LASer:RUNMode?") or self.run_mode
+        self._read_modulation()
+        self.link.ask(f"{self._setpoint_command()} {self.values['power']:.3f}")   # the same power
 
     def emission_on(self):
         if self.link.ask("INTerlock?").strip() != "1":            # 1 = closed
@@ -243,7 +306,9 @@ class CoboltLaser(Driver):
                   "current": float(self.link.ask("LASer:CURRent?")),
                   "interlock_ok": 1.0 if interlock_ok else 0.0,
                   "interlock": "OK" if interlock_ok else "open",
-                  "status": status, "state": state, "run_mode": self.run_mode, "model": self.model,
+                  "status": status, "state": state, "run_mode": self.run_mode,
+                  "pulsed": 1.0 if self.run_mode.lower() == "powermodulation" else 0.0,
+                  "modulation": self.modulation, "model": self.model,
                   "serial": self.serial, "port": str(self.link.port)}
         if state in EMITTING:
             values["emission"] = 1.0
@@ -283,6 +348,7 @@ class SimCobolt:
         self.port = "sim://"
         self.serial = "32070" if serial.lower() == "auto" else serial
         self.state, self.setpoint, self.mode = "Standby", 2.0, "ConstantPower"
+        self.pm_setpoint, self.pm_digital, self.pm_analog = 1.0, "1", "0"
         self.interlock_open, self.fault, self._started = False, "", 0.0
 
     def _state(self):
@@ -300,11 +366,23 @@ class SimCobolt:
         if cmd == "laser:runmode" and arg:
             self.mode = arg
             return "OK"
+        pm = {"laser:powermodulation:power:setpoint": "pm_setpoint",
+              "laser:powermodulation:digital:enabled": "pm_digital",
+              "laser:powermodulation:analog:enabled": "pm_analog"}
+        if cmd in pm and arg:
+            setattr(self, pm[cmd], float(arg) if cmd.endswith("setpoint") else arg)
+            return "OK"
+        if cmd == "laser:powermodulation:digital:modulator" and arg:
+            return "OK"
+        emits = self.pm_setpoint if self.mode.lower() == "powermodulation" else self.setpoint
         answers = {"system:serial:number?": self.serial, "system:model:number?": "0638-06-01-0180-1100",
                    "laser:power:setpoint:max?": "190.000", "laser:hours?": "147.46888733",
                    "laser:constantpower:power:setpoint?": f"{self.setpoint:.3f}",
                    "laser:runmode?": self.mode, "state?": self._state(),
-                   "laser:power?": f"{self.setpoint if on else 0.0:.3f}",
+                   "laser:powermodulation:power:setpoint?": f"{self.pm_setpoint:.3f}",
+                   "laser:powermodulation:digital:enabled?": self.pm_digital,
+                   "laser:powermodulation:analog:enabled?": self.pm_analog,
+                   "laser:power?": f"{emits if on else 0.0:.3f}",
                    "laser:current?": "56.7" if on else "0.0",
                    "interlock?": "0" if self.interlock_open else "1",
                    "fault:state?": "1" if self.fault else "0", "fault?": self.fault or "NoFault"}

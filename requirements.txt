@@ -21,7 +21,7 @@ openpyxl>=3.1         # .xlsx output (detector_power_sweep.py)
 zaber-motion>=7.0      # Zaber stages (zaber.py)
 PyVISA>=1.14           # PM100D power meter (pm100d.py)
 nidaqmx>=1.0           # NI 6363 DAQ: flip mirrors, PDA45 voltage (ni6363.py)
-pulsestreamer>=1.7     # Swabian Pulse Streamer 8/2: the galvo (pulse_streamer.py, galvo.py)
+pulsestreamer>=1.7     # Swabian Pulse Streamer 8/2: the galvo and laser pulses (pulse_streamer.py, galvo.py)
 # Not on PyPI — install by hand:
 #   nkt_tools   SuperK laser (superk.py); a local copy, `pip install -e <path to nkt_tools>`
 #   TimeTagger  PDA45 counts (timetagger.py); comes with Swabian's Time Tagger software

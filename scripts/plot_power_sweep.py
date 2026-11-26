@@ -161,32 +161,42 @@ def describe(model, params):
 
 
 # ---- Plot -----------------------------------------------------------------------------------
+def sweep_label(path, meta):
+    """A sweep's short legend name: its wavelength, and the note in its file name if any
+    ("135023_saturation_curve_green_counts.csv" -> "500 nm · saturation curve green")."""
+    name = f"{meta.get('wavelength_nm', '?').removesuffix('.0')} nm"
+    stem = os.path.basename(path).removesuffix(".csv")
+    stem = stem[:stem.rfind("_counts")] if "_counts" in stem else stem
+    _, _, note = stem.partition("_")                    # the leading HHMMSS time
+    return f"{name} · {note.replace('_', ' ')}" if note else name
+
+
 def plot_counts(ax, path, meta, c, color):
-    """One sweep on ax, in color: its points, its line and its saturation fit.
-    Returns (its largest count rate shown, its legend handles in order)."""
+    """One sweep on ax, in color: its points, its line and its saturation fit (the fits'
+    equations go to the terminal; the legend only names the sweep).
+    Returns (its largest count rate shown, its legend handle, whether a fit is extrapolated)."""
     P_all, R_all = c["power_W"] * 1e3, c["count_rate"]
     std_all = c.get("count_rate_std", np.zeros_like(R_all))
     shown = np.ones_like(P_all, bool) if PLOT_MAX_MW is None else P_all <= PLOT_MAX_MW
     P, R, std = P_all[shown], R_all[shown], std_all[shown]
     x = np.linspace(0, np.nanmax(P), 400)
     name = f"{meta.get('wavelength_nm', '?').removesuffix('.0')} nm"
-    handles = [ax.errorbar(P, R, yerr=std, fmt="o-", ms=3, lw=1, capsize=2, color=color,
-                label=f"{name}: {os.path.basename(path)}")]
+    handle = ax.errorbar(P, R, yerr=std, fmt="o-", ms=3, lw=1, capsize=2, color=color,
+                         label=sweep_label(path, meta))
     print(f"\n{os.path.basename(path)}, {name}   (P in mW, R in counts/s)")
 
     slope, offset = linear_fit(P_all, R_all, FIT_POINTS)
     linear_eq = f"R = {slope:.4g}·P {'+' if offset >= 0 else '−'} {abs(offset):.4g}"
     print(f"Linear fit, {FIT_POINTS} lowest points from {FIT_MIN_MW or 0:g} mW:  {linear_eq}")
-    handles += ax.plot(x, slope * x + offset, "--", color=color, lw=1, alpha=0.7,
-            label=f"  linear fit ({FIT_POINTS} lowest points from {FIT_MIN_MW or 0:g} mW): {linear_eq}")
+    ax.plot(x, slope * x + offset, "--", color=color, lw=1, alpha=0.7)
 
     if not SATURATION_MODEL:
-        return np.nanmax(R), handles
+        return np.nanmax(R), handle, False
     try:
         import scipy  # noqa: F401
     except ImportError:
         print("Saturation fit skipped: it needs scipy (pip install scipy).")
-        return np.nanmax(R), handles
+        return np.nanmax(R), handle, False
     top = np.nanmax(P_all) if SATURATION_FIT_MAX_MW is None else min(SATURATION_FIT_MAX_MW, np.nanmax(P_all))
     k = (P_all >= (FIT_MIN_MW or 0)) & (P_all <= top)
     print(f"Saturation fits, {k.sum()} points from {FIT_MIN_MW or 0:g} to {top:.3g} mW (% off: each point vs the fit):")
@@ -199,17 +209,28 @@ def plot_counts(ax, path, meta, c, color):
         else:
             print(f" {mark}{model:<15} did not converge")
     fit = fits.get(SATURATION_MODEL)
+    extrapolated = False
     if fit:
         params = fit[0]
         f, _, equation, _ = SATURATION_MODELS[SATURATION_MODEL]
         y = f(x, *params)
         inside = x <= top
-        handles += ax.plot(x[inside], y[inside], color=color, lw=2.5, alpha=0.5, zorder=3,
-                label=f"  {SATURATION_MODEL} fit, up to {top:.3g} mW: {equation}\n"
-                      f"  {describe(SATURATION_MODEL, params)}")
+        ax.plot(x[inside], y[inside], color=color, lw=2.5, alpha=0.5, zorder=3)
         if (~inside).any():
             ax.plot(x[~inside], y[~inside], ":", color=color, lw=2, zorder=3)
-    return np.nanmax(R), handles
+            extrapolated = True
+    return np.nanmax(R), handle, extrapolated
+
+
+def style_key():
+    """Gray legend entries saying what each line style is, once for every sweep."""
+    from matplotlib.lines import Line2D
+    gray = dict(color="gray")
+    key = [Line2D([], [], ls="--", lw=1, label=f"linear fit, {FIT_POINTS} lowest points", **gray)]
+    if SATURATION_MODEL:
+        top = "" if SATURATION_FIT_MAX_MW is None else f", up to {SATURATION_FIT_MAX_MW:g} mW"
+        key.append(Line2D([], [], lw=2.5, alpha=0.5, label=f"{SATURATION_MODEL} fit{top}", **gray))
+    return key
 
 
 def plot_deviation(ax_abs, ax_pct, path, meta, c, color):
@@ -399,7 +420,11 @@ def main():
     ax.set_ylabel("Count rate (counts/s, dark subtracted)")
     ax.set_title("Counts vs power" if len(runs) > 1 else runs[0][1].get("started", ""))
     ax.grid(alpha=0.3)
-    ax.legend(handles=[h for d in drawn for h in d[1]], fontsize="small")   # each sweep's entries together
+    key = style_key()
+    if any(d[2] for d in drawn):
+        from matplotlib.lines import Line2D
+        key.append(Line2D([], [], ls=":", lw=2, color="gray", label="extrapolated"))
+    ax.legend(handles=[d[1] for d in drawn] + key, fontsize="small")
     fig.tight_layout()
 
     fig, (ax_abs, ax_pct, ax_res) = plt.subplots(3, 1, sharex=True, num="Linear fit − data vs count rate",
