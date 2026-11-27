@@ -2689,8 +2689,16 @@ def save_objects(objects, path=NODES_FILE, view=None):
     data = {"objects": [o.to_dict() for o in objects]}
     if view is not None:
         data["view"] = view
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    # Whole or not at all: written to a temp file and swapped in, so a crash, a
+    # killed process or a sleeping PC mid-write can't leave a half file that
+    # stops the canvas from starting.
+    text = json.dumps(data, indent=2)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 # ============================================================================
